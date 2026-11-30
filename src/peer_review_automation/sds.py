@@ -1,13 +1,18 @@
-"""Peer Review Automation's one workflow: review a Medidata SDS workbook.
+"""Peer Review Automation's one workflow: review a Medidata SDS.
 
-:func:`run` reads the SDS workbook (and, if given, Rave's validation report)
-and returns the review workbook (:class:`clinical_reporting.workflow.OutputFile`);
-:class:`SDSData` does the checks. Nothing here touches Qt or a folder.
+:func:`run` reads the SDS (Medidata's ZIP, or the workbook in it) and, if
+given, Rave's validation report (its ZIP, or the CSV in it), and returns the
+review workbook (:class:`clinical_reporting.workflow.OutputFile`).
+:class:`SDSData` checks the forms; with ``schedule_only``,
+:mod:`peer_review_automation.schedule` checks the schedule's shell instead.
+Nothing here touches Qt or a folder.
 """
 
 import io
 import os
+import posixpath
 import zipfile
+import zlib
 
 import pandas as pd
 
@@ -19,13 +24,29 @@ from clinical_reporting.workflow import (
     named_output,
     reading_input,
 )
+from peer_review_automation import schedule
 
 #: What the messages call this workflow (in the middle of a sentence).
 WORKFLOW = "the SDS review"
 #: The SDS workbook's sheets the review reads (a list: pandas reads them all).
 SDS_SHEETS = ["Form Definitions", "Codelists"]
+#: In the name of the SDS workbook in Medidata's ZIP (not of a Diff's).
+SDS_NAME_PART = "Design_Specifications"
 #: The validation report's columns the review keeps.
 VALIDATION_COLUMNS = ["Category", "Section", "Error Name", "Description", "Object"]
+#: Rave's validation errors the review leaves out (known to be acceptable).
+#: Each is a regular expression matched anywhere in the Error Name: escape
+#: characters such as ( ? + in a new one.
+IGNORED_VALIDATION_ERRORS = [
+    "Item Group Tabular Display Contains Label",
+    "Multiple dynamic rules on object",
+    "Item length is longer than the longest codelist item",
+    "Hide/Show in Editable Grid",
+    "Rule evaluation might result in too many permutations",
+]
+#: The review workbook's sheets: the form checks' findings, Rave's report.
+FORMS_SHEET = "Form Definition Review"
+VALIDATION_SHEET = "Validation Review"
 #: What a review is called when the SDS file name says nothing.
 DEFAULT_NAME = "Peer Review Automation Output"
 
@@ -41,36 +62,163 @@ def default_file_name(sds_workbook) -> str:
     return f"{study} {DEFAULT_NAME}" if study else DEFAULT_NAME
 
 
-def read_sds(sds_workbook) -> dict:
-    """The SDS workbook's Form Definitions and Codelists sheets, as DataFrames."""
+def _bytes_of(source):
+    """All of *source*: a path's file as bytes, or an open file from its start.
+
+    An open file gives what it reads: bytes, or text if it was opened as text.
+    """
+    if isinstance(source, (str, os.PathLike)):
+        with open(source, "rb") as file:
+            return file.read()
+    if getattr(source, "seekable", lambda: False)():
+        source.seek(0)
+    return source.read()
+
+
+def _member(archive: zipfile.ZipFile, name: str) -> bytes:
+    """The file *name* in *archive*; one it can't open makes the ZIP unreadable."""
+    try:
+        return archive.read(name)
+    except (RuntimeError, NotImplementedError, zlib.error) as exc:
+        # Encrypted (a password), compressed in a way zipfile can't undo, or
+        # damaged: reported, like a broken ZIP, as the file the user chose.
+        raise zipfile.BadZipFile(f"Can't read {name} in the ZIP: {exc}") from exc
+
+
+def _sds_workbook_in(sds_workbook) -> io.BytesIO:
+    """The SDS workbook in *sds_workbook*: Medidata's ZIP, or the workbook itself.
+
+    A workbook is a ZIP too, so what's inside tells them apart. In Medidata's
+    ZIP the SDS is the one workbook (a PDF of the CRFs may come with it), or
+    of several, the one with :data:`SDS_NAME_PART` in its name.
+    """
+    data = _bytes_of(sds_workbook)
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        names = archive.namelist()
+        if "[Content_Types].xml" in names:  # An Office file's parts.
+            return io.BytesIO(data)
+        # A ZIP made on a Mac also holds a "__MACOSX/._<name>" for each file.
+        workbooks = [
+            name
+            for name in names
+            if name.lower().endswith(".xlsx") and not name.startswith("__MACOSX/")
+        ]
+        if len(workbooks) > 1:
+            chosen = [
+                name for name in workbooks if SDS_NAME_PART in posixpath.basename(name)
+            ]
+        else:
+            chosen = workbooks
+        if len(chosen) == 1:
+            return io.BytesIO(_member(archive, chosen[0]))
+    name = file_name_of(sds_workbook, "The file")
+    if not workbooks:
+        raise WorkflowInputError(
+            f"{name} has no workbook (.xlsx) in it, so it isn't an SDS ZIP."
+        )
+    if not chosen:
+        raise WorkflowInputError(
+            f"{name} has {len(workbooks)} workbooks in it and none with "
+            f"{SDS_NAME_PART} in its name, so it isn't an SDS ZIP."
+        )
+    raise WorkflowInputError(
+        f"{name} has {len(chosen)} workbooks with {SDS_NAME_PART} in their "
+        "names; extract the one to review and choose it."
+    )
+
+
+def read_sds(sds_workbook, sheets=SDS_SHEETS, *, as_text: bool = False) -> dict:
+    """The SDS workbook's *sheets*, as DataFrames by sheet name.
+
+    *sds_workbook* is Medidata's SDS ZIP or the workbook in it. By default
+    the Form Definitions and Codelists sheets are read. With *as_text* every
+    cell is read as text and a blank one as "" (pandas would otherwise turn
+    text such as "None" or "NA" into NaN).
+    """
+    sheets = list(sheets)
+    options = {"dtype": str, "keep_default_na": False} if as_text else {}
     # Reading a workbook, pandas' ValueError and ImportError (an old .xls, or
     # a password-protected workbook) can only mean the file isn't one it reads.
     with reading_input(
         sds_workbook,
-        "an SDS workbook (.xlsx)",
+        "an SDS ZIP or workbook (.zip or .xlsx)",
         unreadable=(zipfile.BadZipFile, KeyError, ValueError, ImportError),
         damage="damaged or password-protected",
     ):
-        with pd.ExcelFile(sds_workbook) as workbook:
-            sheets = workbook.sheet_names
-            missing = [sheet for sheet in SDS_SHEETS if sheet not in sheets]
+        with pd.ExcelFile(_sds_workbook_in(sds_workbook)) as workbook:
+            names = workbook.sheet_names
+            missing = [sheet for sheet in sheets if sheet not in names]
             if missing:
                 raise WorkflowInputError(
                     f"{file_name_of(sds_workbook, 'The file')} has no "
                     f"{' or '.join(missing)} sheet, so it isn't an SDS workbook."
                 )
-            return workbook.parse(sheet_name=SDS_SHEETS)
+            return workbook.parse(sheet_name=sheets, **options)
+
+
+def read_schedule(sds_workbook) -> pd.DataFrame:
+    """The SDS's Schedule - Tree sheet, every cell as text (a blank one "").
+
+    Excel's error cells still come back as NaN, which
+    :func:`~peer_review_automation.schedule.review_schedule` reads as blank.
+    Raises :class:`~clinical_reporting.workflow.WorkflowInputError` when the
+    sheet, or a column the schedule review reads, is missing.
+    """
+    tree = read_sds(sds_workbook, [schedule.TREE_SHEET], as_text=True)
+    tree = tree[schedule.TREE_SHEET]
+    missing = [column for column in schedule.TREE_COLUMNS if column not in tree.columns]
+    if missing:
+        names = ", ".join(f'"{column}"' for column in missing)
+        columns = "column" if len(missing) == 1 else "columns"
+        raise WorkflowInputError(
+            f"{file_name_of(sds_workbook, 'The file')} has no {names} {columns} in "
+            f"its {schedule.TREE_SHEET} sheet, which {WORKFLOW} reads."
+        )
+    return tree
+
+
+def _validation_csv_in(validation):
+    """The report in *validation*: Rave's validation ZIP, or the CSV itself.
+
+    From the ZIP, the first CSV (by name) with :data:`VALIDATION_COLUMNS`:
+    Rave's download also holds a CDDCompare report, with other columns.
+    """
+    data = _bytes_of(validation)
+    if isinstance(data, str):  # A CSV opened as text (it can't be a ZIP).
+        return io.StringIO(data)
+    if not zipfile.is_zipfile(io.BytesIO(data)):
+        return io.BytesIO(data)
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        for name in sorted(archive.namelist()):
+            if not name.lower().endswith(".csv"):
+                continue
+            report = _member(archive, name)
+            try:
+                columns = pd.read_csv(io.BytesIO(report), nrows=0).columns
+            except ValueError:  # Empty, or not a table: not the report.
+                continue
+            if all(column in columns for column in VALIDATION_COLUMNS):
+                return io.BytesIO(report)
+    raise WorkflowInputError(
+        f"{file_name_of(validation, 'The file')} has no CSV with the "
+        f"{', '.join(VALIDATION_COLUMNS)} columns in it, so it isn't Rave's "
+        "validation report."
+    )
 
 
 def read_validation(validation) -> pd.DataFrame:
-    """Rave's validation report (a CSV), checked for the columns the review keeps."""
+    """Rave's validation report, checked for the columns the review keeps.
+
+    *validation* is Rave's validation ZIP or the CSV in it.
+    """
     # Reading a CSV, pandas' ValueError (not text, not a table) means the same.
     with reading_input(
         validation,
-        "Rave's validation report (CSV)",
-        unreadable=(KeyError, ValueError),
+        "Rave's validation report (ZIP or CSV)",
+        unreadable=(zipfile.BadZipFile, KeyError, ValueError),
+        damage="damaged or password-protected",
     ):
-        report = pd.read_csv(validation)
+        report = pd.read_csv(_validation_csv_in(validation))
     missing = [column for column in VALIDATION_COLUMNS if column not in report.columns]
     if missing:
         columns = "column" if len(missing) == 1 else "columns"
@@ -81,42 +229,107 @@ def read_validation(validation) -> pd.DataFrame:
     return report
 
 
+def review_validation(report) -> pd.DataFrame:
+    """Rave's validation report as the review lists it.
+
+    Its :data:`VALIDATION_COLUMNS`, without the rows of
+    :data:`IGNORED_VALIDATION_ERRORS` and without repeated rows.
+    """
+    report = report[VALIDATION_COLUMNS]
+    report = report[
+        ~report["Error Name"]
+        .astype(str)
+        .str.contains("|".join(IGNORED_VALIDATION_ERRORS))
+    ]
+    return report.drop_duplicates()
+
+
+def write_review(target, sheets) -> None:
+    """Write the review workbook to *target* (a path or a binary file).
+
+    *sheets* maps each sheet's name to its rows (a DataFrame), in order. Every
+    sheet gets the blue header; columns A to C are 30 wide, the rest fit.
+    """
+    with pd.ExcelWriter(target, engine="xlsxwriter") as writer:
+        blue_header_format = writer.book.add_format(
+            {
+                "bg_color": "#B7DEE8",
+                "text_wrap": True,
+                "valign": "vcenter",
+                "align": "center",
+                "bold": True,
+                "border": 2,
+            }
+        )
+        for name, frame in sheets.items():
+            frame.to_excel(writer, sheet_name=name, index=False)
+            worksheet = writer.sheets[name]
+            for column, title in enumerate(frame.columns):
+                worksheet.write(0, column, title, blue_header_format)
+            # Fit first: a width set before autofit only sets its minimum.
+            worksheet.autofit()
+            worksheet.set_row(0, 40)
+            worksheet.set_column("A:C", 30)
+
+
 def run(
     sds_workbook,
     *,
     validation=None,
     check_naming: bool = False,
+    schedule_only: bool = False,
     file_name: str = "",
 ) -> OutputFile:
-    """Review an SDS workbook and return the findings as a workbook.
+    """Review an SDS and return the findings as a workbook.
 
-    *sds_workbook* and *validation* (Rave's validation report, a CSV; optional)
-    are paths or file-like objects. With *check_naming* the naming conventions
-    are checked too. The workbook is named *file_name* (or
-    :func:`default_file_name`) plus the date and time. Raises
-    :class:`~clinical_reporting.workflow.WorkflowInputError` when a file is
-    gone or isn't what the review reads.
+    *sds_workbook* (Medidata's SDS ZIP, or the workbook in it) and
+    *validation* (Rave's validation report, its ZIP or the CSV in it;
+    optional) are paths or file-like objects. With *check_naming* the naming
+    conventions are checked too. With *schedule_only* only the shell of the
+    schedule is reviewed (its event groups and events, see
+    :mod:`peer_review_automation.schedule`), not the forms. The workbook is
+    named *file_name* (or :func:`default_file_name`) plus the date and time.
+    Raises :class:`~clinical_reporting.workflow.WorkflowInputError` when a
+    file is gone or isn't what the review reads.
     """
-    sheets = read_sds(sds_workbook)
-    report = read_validation(validation) if validation else None
-    try:
-        review = SDSData(check_naming, sheets, report)
-    except KeyError as exc:
-        # The checks read the columns they need as they go (some only for some
-        # rows), so a missing one shows up here.
-        if not exc.args:  # Not a missing column.
-            raise
-        raise WorkflowInputError(
-            f'{file_name_of(sds_workbook, "The file")} has no "{exc.args[0]}" column in its '
-            f"{' or '.join(SDS_SHEETS)} sheet, which {WORKFLOW} reads."
-        ) from exc
     buffer = io.BytesIO()
-    review.output(buffer)
+    if schedule_only:
+        tree = read_schedule(sds_workbook)
+        report = read_validation(validation) if validation else None
+        findings = schedule.review_schedule(tree, check_naming=check_naming)
+        review_sheets = {schedule.REVIEW_SHEET: findings}
+        if report is not None:
+            review_sheets[VALIDATION_SHEET] = review_validation(report)
+        write_review(buffer, review_sheets)
+    else:
+        sheets = read_sds(sds_workbook)
+        report = read_validation(validation) if validation else None
+        try:
+            review = SDSData(check_naming, sheets, report)
+        except KeyError as exc:
+            # The checks read the columns they need as they go (some only for
+            # some rows), so a missing one shows up here.
+            if not exc.args:  # Not a missing column.
+                raise
+            raise WorkflowInputError(
+                f'{file_name_of(sds_workbook, "The file")} has no "{exc.args[0]}" '
+                f"column in its {' or '.join(SDS_SHEETS)} sheet, which {WORKFLOW} "
+                "reads."
+            ) from exc
+        review.output(buffer)
     return named_output(
         buffer.getvalue(),
         file_name=file_name,
         default_name=default_file_name(sds_workbook),
     )
+
+
+def _or_blank(value) -> str:
+    """*value* as a finding's details show it.
+
+    "blank" for an empty cell, or for text pandas reads as empty, such as "NA".
+    """
+    return "blank" if pd.isnull(value) else str(value)
 
 
 class SDSData:
@@ -137,19 +350,7 @@ class SDSData:
             self.validation(val_df)
 
     def validation(self, val_df):
-        self.val_df = val_df
-        self.val_df = self.val_df[VALIDATION_COLUMNS]
-        to_remove = [
-            "Item Group Tabular Display Contains Label",
-            "Multiple dynamic rules on object",
-            "Item length is longer than the longest codelist item",
-            "Hide/Show in Editable Grid",
-            "Rule evaluation might result in too many permutations",
-        ]
-        self.val_df = self.val_df[
-            ~self.val_df["Error Name"].astype(str).str.contains("|".join(to_remove))
-        ]
-        self.val_df = self.val_df.drop_duplicates()
+        self.val_df = review_validation(val_df)
 
     def APR(self, nameCheck=False):
         df = self.df
@@ -216,7 +417,7 @@ class SDSData:
                             + df.loc[i, "Item Name"]
                             + " | "
                             + "External ID:"
-                            + df.loc[i, "External ID"],
+                            + _or_blank(df.loc[i, "External ID"]),
                         ]
                     )
 
@@ -288,7 +489,7 @@ class SDSData:
                             + df.loc[i, "Item Group Name"]
                             + " | "
                             + "External ID:"
-                            + df.loc[i, "External ID"],
+                            + _or_blank(df.loc[i, "External ID"]),
                         ]
                     )
 
@@ -763,33 +964,7 @@ class SDSData:
                 "Details",
             ],
         )
-        with pd.ExcelWriter(target, engine="xlsxwriter") as writer:
-            output_df.to_excel(writer, sheet_name="Form Definition Review", index=False)
-            worksheet1 = writer.sheets["Form Definition Review"]
-            blue_header_format = writer.book.add_format(
-                {
-                    "bg_color": "#B7DEE8",
-                    "text_wrap": True,
-                    "valign": "vcenter",
-                    "align": "center",
-                    "bold": True,
-                    "border": 2,
-                }
-            )
-            for i in range(5):
-                worksheet1.write(0, i, output_df.columns.values[i], blue_header_format)
-            worksheet1.autofit()
-            worksheet1.set_row(0, 40)
-            worksheet1.set_column("A:C", 30)
-            if self.has_validation:
-                self.val_df.to_excel(
-                    writer, sheet_name="Validation Review", index=False
-                )
-                worksheet2 = writer.sheets["Validation Review"]
-                for i in range(5):
-                    worksheet2.write(
-                        0, i, self.val_df.columns.values[i], blue_header_format
-                    )
-                worksheet2.autofit()
-                worksheet2.set_row(0, 40)
-                worksheet2.set_column("A:C", 30)
+        sheets = {FORMS_SHEET: output_df}
+        if self.has_validation:
+            sheets[VALIDATION_SHEET] = self.val_df
+        write_review(target, sheets)
