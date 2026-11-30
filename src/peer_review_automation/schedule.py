@@ -1,11 +1,14 @@
 """Peer Review Automation's schedule review: the shell of an SDS's schedule.
 
 The shell is the event groups and their events on the SDS workbook's
-"Schedule - Tree" sheet; the forms in each event aren't reviewed.
-:func:`review_schedule` lists where the shell breaks CCI's build
+"Schedule - Tree" sheet; the forms in each event aren't checked, only their
+order. :func:`review_schedule` lists where the shell breaks CCI's build
 conventions, in schedule order. Nothing here reads a file or touches Qt
 (:func:`peer_review_automation.sds.read_schedule` reads the sheet).
 """
+
+import math
+import re
 
 import pandas as pd
 
@@ -23,6 +26,8 @@ EVENT = "Event"
 EVENT_NAME = "Event Name"
 FORM = "Form"
 TYPE = "Type"
+REPEATS = "Repeats"
+REPEAT_MAXIMUM = "RMax"
 EXTERNAL_ID = "External ID"
 SHORT_LABEL = "Short Label"
 OFFSET_TYPE = "Event Window: Offset Type"
@@ -36,6 +41,8 @@ TREE_COLUMNS = [
     EVENT_NAME,
     FORM,
     TYPE,
+    REPEATS,
+    REPEAT_MAXIMUM,
     EXTERNAL_ID,
     SHORT_LABEL,
     OFFSET_TYPE,
@@ -48,10 +55,14 @@ TREE_COLUMNS = [
 EXPECTED_OVERDUE_DAYS = 10
 #: The Offset Type every event has; the SDS shows it as a blank cell.
 NO_OFFSET = ("", "None")
-#: A group the site adds when it's needed: it needn't be dynamic.
+#: A group the site adds when it's needed: it needn't be dynamic, and it
+#: repeats (Repeats Yes, a Repeat Maximum above 1).
 UNSCHEDULED = "Unscheduled"
 #: An event that holds log forms: it needn't have Overdue Days.
 LOG = "Log"
+#: The words of a label, as form order compares them (no case, no
+#: punctuation): runs of letters and runs of digits, so "CD4" is "cd", "4".
+WORD = re.compile(r"[a-z]+|[0-9]+")
 #: How CCI's names and Dynamic Rules start (the naming checks).
 GROUP_PREFIX = "eg_"
 EVENT_PREFIX = "ev_"
@@ -68,11 +79,13 @@ def review_schedule(tree: pd.DataFrame, *, check_naming: bool = False) -> pd.Dat
     - Every event: Offset Type None, Overdue Days 10 (a Log event needn't
       have any), No Future Date Yes, and an External ID that matches its name.
     - The first event group that isn't Unscheduled isn't dynamic; every
-      later one that isn't Unscheduled is.
+      later one that isn't Unscheduled is. An Unscheduled group repeats.
     - In a group of several events, every event is dynamic.
     - A group's External ID matches its name; the event of a group of one
       has the group's label, and (for a group named eg_…) its name with ev_.
     - No label has a leading, trailing or double space.
+    - An event's forms are in order: a Prompt form first, then A to Z,
+      with "X Confirmation" just before "X".
     """
     groups = _groups(tree.fillna("").astype(str))
     first = next(
@@ -86,27 +99,34 @@ def review_schedule(tree: pd.DataFrame, *, check_naming: bool = False) -> pd.Dat
     findings = []
     for i, (group, events) in enumerate(groups):
         findings += _group_findings(group, first=i == first, check_naming=check_naming)
-        for event in events:
+        for event, forms in events:
             findings += _event_findings(
-                event, group, event_count=len(events), check_naming=check_naming
+                event,
+                group,
+                event_count=len(events),
+                forms=forms,
+                check_naming=check_naming,
             )
     return pd.DataFrame(findings, columns=REVIEW_COLUMNS)
 
 
 def _groups(tree: pd.DataFrame) -> list:
-    """The event groups in schedule order, each with its events.
+    """The event groups in schedule order, each with its events and their forms.
 
-    A row with an event label or name is an event, of the group row above
-    it; one with only a group label or name is a group. Form rows, the
-    casebook row, blank rows and events before any group are left out.
+    A row with a form is a form of the event above it; one with an event
+    label or name is an event, of the group row above it; one with only a
+    group label or name is a group. The casebook row, blank rows, and events
+    or forms with nothing above them are left out. Each group comes as
+    (group row, [(event row, [form labels]), ...]).
     """
     groups = []
     for row in tree.to_dict("records"):
         if _fixed(row[FORM]):
-            continue
-        if _fixed(row[EVENT]) or _fixed(row[EVENT_NAME]):
+            if groups and groups[-1][1]:
+                groups[-1][1][-1][1].append(row[FORM])
+        elif _fixed(row[EVENT]) or _fixed(row[EVENT_NAME]):
             if groups:
-                groups[-1][1].append(row)
+                groups[-1][1].append((row, []))
         elif _fixed(row[GROUP]) or _fixed(row[GROUP_NAME]):
             groups.append((row, []))
     return groups
@@ -131,6 +151,12 @@ def _group_findings(group: dict, *, first: bool, check_naming: bool) -> list:
         add(
             "Event Group is not dynamic",
             f"Event Group Name: {name} has no Dynamic Rule",
+        )
+    if _fixed(group[TYPE]) == UNSCHEDULED and not _repeats(group):
+        add(
+            "Unscheduled Event Group does not repeat",
+            f"Event Group Name: {name} | Repeats: {_fixed(group[REPEATS]) or 'blank'} "
+            f"| Repeat Maximum: {_fixed(group[REPEAT_MAXIMUM]) or 'blank'}",
         )
     if group[EXTERNAL_ID] != name:
         add(
@@ -157,9 +183,12 @@ def _group_findings(group: dict, *, first: bool, check_naming: bool) -> list:
 
 
 def _event_findings(
-    event: dict, group: dict, *, event_count: int, check_naming: bool
+    event: dict, group: dict, *, event_count: int, forms: list, check_naming: bool
 ) -> list:
-    """The findings on *event*, one of *event_count* events in *group*."""
+    """The findings on *event*, one of *event_count* events in *group*.
+
+    *forms* are the event's form labels, in the schedule's order.
+    """
     group_label, group_name = group[GROUP], group[GROUP_NAME]
     label, name = event[EVENT], event[EVENT_NAME]
     rules = _rules(event[DYNAMIC_RULE])
@@ -217,6 +246,12 @@ def _event_findings(
     ]
     if spaced:
         add("Extra spaces in label", " | ".join(spaced))
+    expected = _form_order(forms)
+    if expected != forms:
+        add(
+            "Forms not in order",
+            f"Event Name: {name} | Expected: {', '.join(map(_even, expected))}",
+        )
     if check_naming:
         if not name.startswith(EVENT_PREFIX):
             add(
@@ -234,6 +269,31 @@ def _event_findings(
     return found
 
 
+def _form_order(forms: list) -> list:
+    """*forms* (labels) in CCI's order.
+
+    A form with "Prompt" among its words first; then A to Z by words, with
+    case, punctuation and spacing ignored and numbers compared as numbers;
+    "X Confirmation" just before "X" when the event has X. The sort is
+    stable, so forms that compare equal keep their order.
+    """
+    present = {tuple(WORD.findall(form.lower())) for form in forms}
+
+    def key(form):
+        words = WORD.findall(form.lower())
+        prompt = 0 if "prompt" in words else 1
+        if words[-1:] == ["confirmation"] and tuple(words[:-1]) in present:
+            return prompt, _by_number(words[:-1]), 0
+        return prompt, _by_number(words), 1
+
+    return sorted(forms, key=key)
+
+
+def _by_number(words: list) -> list:
+    """*words* to sort with, numbers as numbers ("2" before "10")."""
+    return [(0, int(word), "") if word.isdigit() else (1, 0, word) for word in words]
+
+
 def _fixed(cell: str) -> str:
     """A cell of fixed values (Type, Yes/No, ...) as compared: no spaces round it."""
     return cell.strip()
@@ -242,6 +302,18 @@ def _fixed(cell: str) -> str:
 def _rules(cell: str) -> list:
     """The Dynamic Rules a cell names (a comma-separated list)."""
     return [rule.strip() for rule in cell.split(",") if rule.strip()]
+
+
+def _repeats(group: dict) -> bool:
+    """Whether *group* can be added more than once.
+
+    That is Repeats Yes and a finite Repeat Maximum above 1.
+    """
+    try:
+        maximum = float(group[REPEAT_MAXIMUM])
+    except ValueError:
+        return False
+    return _fixed(group[REPEATS]) == "Yes" and math.isfinite(maximum) and maximum > 1
 
 
 def _overdue_days_ok(cell: str) -> bool:

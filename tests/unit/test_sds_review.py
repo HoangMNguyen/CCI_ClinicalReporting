@@ -16,7 +16,9 @@ NONE = float("nan")
 def _sds_workbook() -> bytes:
     """A made-up SDS with one item and one item group, both with problems.
 
-    The item's label is longer than 30 characters, wider than column C.
+    The item's label is longer than 30 characters, wider than column C. Its
+    study setup has no casebook signature statement, no DMR plan and no
+    S_SETSS_ENROLLED rule (only S_SETSS_ENROLLED2).
     """
     forms = pd.DataFrame(
         {
@@ -37,6 +39,8 @@ def _sds_workbook() -> bytes:
             "Mask": [NONE, NONE],
             "Derived": [NONE, NONE],
             "Unit Codelist": [NONE, NONE],
+            "Controlling Item": [NONE, NONE],
+            "Controlling Item Values": [NONE, NONE],
         }
     )
     codelists = pd.DataFrame(
@@ -48,7 +52,55 @@ def _sds_workbook() -> bytes:
             "Item Group Name": ["CL_YN"],
         }
     )
-    return _workbook({"Form Definitions": forms, "Codelists": codelists})
+    settings = pd.DataFrame(
+        {
+            "Setting": [
+                "Casebook Signature Definition : Method",
+                "Casebook Signature Definition : Meaning",
+                "Casebook Signature Definition : Statement",
+                "Study Closeout Signature Definition : Method",
+                "Study Closeout Signature Definition : Meaning",
+                "Study Closeout Signature Definition : Statement",
+            ],
+            "Value": ["Electronic", "Signed", NONE, "Electronic", "Signed", "I attest"],
+        }
+    )
+    plans = pd.DataFrame({"Name": ["SDV Plan", NONE], "Review Task": ["SDV", NONE]})
+    rules = pd.DataFrame({"Name": ["S_SETSS_ENROLLED2", "S_SETSS_WITHDRAWN"]})
+    return _workbook(
+        {
+            "Form Definitions": forms,
+            "Codelists": codelists,
+            "Study Settings": settings,
+            "Review Plans": plans,
+            "Rules": rules,
+        }
+    )
+
+
+#: The setup sheets of an SDS, which only the form review reads.
+SETUP_SHEETS = ["Study Settings", "Review Plans", "Rules"]
+#: What the study setup review finds in :func:`_sds_workbook`.
+SETUP_FINDINGS = [
+    [
+        "Study Settings",
+        "Casebook Signature Definition : Statement",
+        "Signature definition is missing",
+        "Casebook Signature Definition : Statement has no value",
+    ],
+    [
+        "Review Plans",
+        "DMR",
+        "Review plan is missing",
+        "Review Plans has no plan with Review Task DMR",
+    ],
+    [
+        "Rules",
+        "S_SETSS_ENROLLED",
+        "Subject status rule is missing",
+        "Rules has no S_SETSS_ENROLLED rule",
+    ],
+]
 
 
 def _validation_report() -> bytes:
@@ -152,6 +204,8 @@ def _schedule_tree() -> pd.DataFrame:
             "Event Name": ["", "", "ev_STATUS", "", "ev_FUPM3", "ev_FUPM3", "ev_FUPM6"],
             "Form": ["", "", "", "", "", "Physical Exam", ""],
             "Type": ["", "EDC", "Enrolled", "EDC", "EDC", "", "EDC"],
+            "Repeats": ["", "No", "No", "No", "No", "", "No"],
+            "RMax": [""] * 7,
             "External ID": [
                 "",
                 "eg_STATUS",
@@ -232,10 +286,10 @@ BLUE_HEADER = (
 def test_it_lists_the_problems_it_finds():
     output = sds.run(_upload(_sds_workbook(), "STUDY01-SDS v3.xlsx"))
 
+    workbook = load_workbook(io.BytesIO(output.data))
     assert output.name.startswith("STUDY01 Peer Review Automation Output ")
-    assert load_workbook(io.BytesIO(output.data)).sheetnames == [
-        "Form Definition Review"
-    ]
+    assert workbook.sheetnames == ["Form Definition Review", "Study Setup Review"]
+    assert _rows(workbook["Study Setup Review"]) == SETUP_FINDINGS
     assert _findings(output) == [
         "Item Name Length",
         "Not Required",
@@ -251,6 +305,328 @@ def test_naming_checks_are_added_when_asked_for():
     output = sds.run(_upload(_sds_workbook(), "STUDY01-SDS.xlsx"), check_naming=True)
 
     assert "Wrong Item Name for Date Item" in _findings(output)
+
+
+#: The Form Definitions columns the form checks read for these items.
+FORM_COLUMNS = [
+    "Form Label",
+    "Item Group Label",
+    "Label",
+    "Item Name",
+    "External ID",
+    "Required",
+    "Data Type",
+    "No Future Date",
+    "Codelist",
+    "Control Type",
+    "Item Group Name",
+    "Visual Group",
+    "Header Visible",
+    "Hover Help",
+    "Mask",
+    "Derived",
+    "Unit Codelist",
+    "Controlling Item",
+    "Controlling Item Values",
+]
+
+
+def _naming_sds(*item_groups) -> bytes:
+    """A made-up SDS with clean names but for the ones under test.
+
+    Each item group is (form, item group name, [(item name, codelist), ...]);
+    an item is a codelist item (a Text item when its codelist is None), and
+    each codelist has two choices.
+    """
+    rows, codelists = [], []
+    for form, group, items in item_groups:
+        rows.append(
+            {
+                "Form Label": form,
+                "Item Group Label": group,
+                "External ID": group,
+                "Item Group Name": group,
+                "Visual Group": "Yes",
+                "Header Visible": "Yes",
+            }
+        )
+        for name, codelist in items:
+            rows.append(
+                {
+                    "Form Label": form,
+                    "Item Group Label": group,
+                    "Label": name,
+                    "Item Name": name,
+                    "External ID": name,
+                    "Required": "Yes",
+                    "Data Type": "Codelist" if codelist else "Text",
+                    "No Future Date": "No",
+                    "Codelist": codelist or NONE,
+                    "Control Type": "Radio Buttons - Horizontal",
+                    "Item Group Name": group,
+                }
+            )
+            codelists.append(codelist)
+    choices = pd.DataFrame(
+        [
+            {"Name": codelist, "Hidden": False, "Choice Code": code}
+            for codelist in sorted({c for c in codelists if c})
+            for code in (1, 2)
+        ],
+        columns=["Name", "Hidden", "Choice Code"],
+    )
+    return _workbook(
+        {
+            "Form Definitions": pd.DataFrame(rows, columns=FORM_COLUMNS),
+            "Codelists": choices,
+        }
+    )
+
+
+def _naming_findings(sds_file: bytes) -> list:
+    """The YS/NS findings of a review with naming checks: (form, type, details)."""
+    output = sds.run(_upload(sds_file, "STUDY01-SDS.xlsx"), check_naming=True)
+    sheet = load_workbook(io.BytesIO(output.data))["Form Definition Review"]
+    return [
+        (row[0], row[3], row[4])
+        for row in sheet.iter_rows(min_row=2, values_only=True)
+        if "shared" in row[3].lower()
+    ]
+
+
+def test_an_item_in_one_item_group_must_be_ns_whatever_its_codelist_part_says():
+    """The codelist part (_cl_NS_...) used to hide the item's own YS."""
+    sds_file = _naming_sds(
+        ("Adverse Event", "IG_NS_NA_AE1", [("CL_YS_NH_AETRT_cl_NS_TRT1", "cl_NS_TRT1")])
+    )
+
+    assert _naming_findings(sds_file) == [
+        (
+            "Adverse Event",
+            "Not shared item named as YS or missing NS",
+            "Item Name:CL_YS_NH_AETRT_cl_NS_TRT1 is not shared",
+        )
+    ]
+
+
+def test_an_item_reused_across_forms_in_one_item_group_is_not_shared():
+    visit = [("CL_NS_NH_VISIT_cl_NS_VISIT1", "cl_NS_VISIT1")]
+
+    sds_file = _naming_sds(
+        ("Month 3", "IG_YS_NA_VISIT1", visit), ("Month 6", "IG_YS_NA_VISIT1", visit)
+    )
+
+    assert _naming_findings(sds_file) == []
+
+
+def test_an_item_in_two_item_groups_must_be_ys_and_is_listed_once():
+    """On its first row, even with its codelist part saying YS (the old blind spot)."""
+    done = ("CL_NS_NH_DONE_cl_YS_YN1", "cl_YS_YN1")
+    medication = [done, ("CL_NS_NH_ONGO_cl_YS_YN1", "cl_YS_YN1")]
+    # Three rows of the item, in two item groups (one of them in two forms).
+    sds_file = _naming_sds(
+        ("Adverse Event", "IG_NS_NA_AE1", [done]),
+        ("Medication", "IG_YS_NA_CM1", medication),
+        ("Medication Log", "IG_YS_NA_CM1", medication),
+    )
+
+    assert _naming_findings(sds_file) == [
+        (
+            "Adverse Event",
+            "Shared item named as NS or missing YS",
+            "Item Name:CL_NS_NH_DONE_cl_YS_YN1 is shared 2 times",
+        )
+    ]
+
+
+def test_a_codelist_is_shared_when_more_than_one_item_uses_it():
+    sds_file = _naming_sds(
+        (
+            "Adverse Event",
+            "IG_NS_NA_AE1",
+            [
+                ("CL_NS_NH_SER_cl_NS_YN1", "cl_NS_YN1"),
+                ("CL_NS_NH_ONGO_cl_NS_YN1", "cl_NS_YN1"),
+                ("CL_NS_NH_GRADE_cl_YS_GRADE1", "cl_YS_GRADE1"),
+            ],
+        )
+    )
+
+    assert _naming_findings(sds_file) == [
+        (
+            "Adverse Event",
+            "Shared codelist named as NS or missing YS",
+            "Codelist:cl_NS_YN1 is shared 2 times",
+        ),
+        (
+            "Adverse Event",
+            "Shared codelist named as NS or missing YS",
+            "Codelist:cl_NS_YN1 is shared 2 times",
+        ),
+        (
+            "Adverse Event",
+            "Not shared codelist named as YS or missing NS",
+            "Codelist:cl_YS_GRADE1 is not shared.",
+        ),
+    ]
+
+
+def test_an_item_group_in_two_forms_must_be_ys():
+    visit = [("CL_NS_NH_VISIT_cl_NS_VISIT1", "cl_NS_VISIT1")]
+
+    sds_file = _naming_sds(
+        ("Month 3", "IG_NS_NA_VISIT1", visit), ("Month 6", "IG_NS_NA_VISIT1", visit)
+    )
+
+    assert _naming_findings(sds_file) == [
+        (
+            "Month 3",
+            "Shared item group named as NS or missing YS",
+            "Item Group Name: IG_NS_NA_VISIT1 is shared 2 times",
+        ),
+        (
+            "Month 6",
+            "Shared item group named as NS or missing YS",
+            "Item Group Name: IG_NS_NA_VISIT1 is shared 2 times",
+        ),
+    ]
+
+
+def test_a_name_without_a_marker_is_flagged_not_a_crash():
+    sds_file = _naming_sds(("Demographics", "IG_NS_NA_DM1", [("SEX", None)]))
+
+    assert _naming_findings(sds_file) == [
+        (
+            "Demographics",
+            "Not shared item named as YS or missing NS",
+            "Item Name:SEX is not shared",
+        )
+    ]
+
+
+#: The End of Study reason item of :func:`_controlled_sds`, written as a
+#: Controlling Item ("<item group>.<item>").
+REASON = "IG_NS_NA_EOS1.CL_NS_NH_EOSREAS_cl_NS_EOSREAS1"
+
+
+def _controlled_sds(values, group_values=NONE, controller=REASON) -> bytes:
+    """A made-up SDS where *controller* controls an item and an item group.
+
+    The reason's codelist has codes 1 and 2, a hidden 4, and a blank code
+    on its first row, as real codelists do. *values* control the "Specify"
+    item, *group_values* the Adverse Event item group.
+    """
+    rows = [
+        {"Item Group Name": "IG_NS_NA_EOS1", "Form Label": "End of Study"},
+        {
+            "Form Label": "End of Study",
+            "Item Group Name": "IG_NS_NA_EOS1",
+            "Item Name": "CL_NS_NH_EOSREAS_cl_NS_EOSREAS1",
+            "Label": "Reason",
+            "Data Type": "Codelist",
+            "Codelist": "cl_NS_EOSREAS1",
+            "Control Type": "Radio Buttons - Horizontal",
+        },
+        {
+            "Form Label": "End of Study",
+            "Item Group Name": "IG_NS_NA_EOS1",
+            "Item Name": "TX_NS_YH_EOSTERM",
+            "Label": "Specify",
+            "Data Type": "Text",
+            "Controlling Item": controller,
+            "Controlling Item Values": values,
+        },
+        {
+            "Form Label": "Adverse Event",
+            "Item Group Name": "IG_NS_NA_AE1",
+            "Controlling Item": controller,
+            "Controlling Item Values": group_values,
+        },
+    ]
+    for row in rows:
+        row.update(
+            {
+                "Item Group Label": row["Item Group Name"],
+                "External ID": row.get("Item Name", row["Item Group Name"]),
+                "Required": "Yes",
+                "No Future Date": "No",
+                "Visual Group": "Yes",
+                "Header Visible": "Yes",
+            }
+        )
+    codes = pd.DataFrame(
+        {
+            "Name": ["cl_NS_EOSREAS1"] * 4,
+            "Hidden": [False, False, False, True],
+            # Blank first, so pandas alone would read the codes as 1.0, 2.0, 4.0.
+            "Choice Code": [NONE, 1, 2, 4],
+        }
+    )
+    return _workbook(
+        {
+            "Form Definitions": pd.DataFrame(rows, columns=FORM_COLUMNS),
+            "Codelists": codes,
+        }
+    )
+
+
+def _controlled_findings(sds_file: bytes) -> list:
+    """The "Controlling Item Value not in codelist" rows: (form, item, details)."""
+    output = sds.run(_upload(sds_file, "STUDY01-SDS.xlsx"))
+    sheet = load_workbook(io.BytesIO(output.data))["Form Definition Review"]
+    return [
+        (row[0], row[2], row[4])
+        for row in sheet.iter_rows(min_row=2, values_only=True)
+        if row[3] == "Controlling Item Value not in codelist"
+    ]
+
+
+def test_controlling_values_not_in_the_codelist_are_listed():
+    """Spaces and blanks don't matter; a hidden code (4) counts as in the codelist."""
+    assert _controlled_findings(_controlled_sds("1, 4,5 ,6,", group_values="2,9")) == [
+        (
+            "End of Study",
+            "Specify",
+            f"Item Name: TX_NS_YH_EOSTERM | Controlling Item: {REASON} | "
+            "not in cl_NS_EOSREAS1: 5, 6",
+        ),
+        (
+            "Adverse Event",
+            "n/a",
+            f"Item Group Name: IG_NS_NA_AE1 | Controlling Item: {REASON} | "
+            "not in cl_NS_EOSREAS1: 9",
+        ),
+    ]
+
+
+def test_controlling_values_in_the_codelist_pass():
+    assert _controlled_findings(_controlled_sds("1,2,4", group_values="1")) == []
+
+
+def test_a_numeric_controlling_value_is_compared_as_written():
+    """A cell of 5 isn't read as 5.0, nor a code of 1 as 1.0."""
+    assert _controlled_findings(_controlled_sds(5, group_values=1)) == [
+        (
+            "End of Study",
+            "Specify",
+            f"Item Name: TX_NS_YH_EOSTERM | Controlling Item: {REASON} | "
+            "not in cl_NS_EOSREAS1: 5",
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    "controller",
+    [
+        "IG_NS_NA_EOS1.CL_NS_NH_OTHER_cl_NS_EOSREAS1",  # Not an item of the SDS.
+        "IG_NS_NA_EOS1.TX_NS_YH_EOSTERM",  # Not a codelist item.
+        "CL_NS_NH_EOSREAS_cl_NS_EOSREAS1",  # No item group.
+    ],
+)
+def test_a_controller_without_codes_to_compare_is_skipped(controller):
+    sds_file = _controlled_sds("7", group_values="8", controller=controller)
+
+    assert _controlled_findings(sds_file) == []
 
 
 def test_the_validation_report_gets_its_own_sheet_without_the_ignored_errors():
@@ -270,14 +646,18 @@ def test_the_validation_report_gets_its_own_sheet_without_the_ignored_errors():
 
 
 def test_the_review_workbook_keeps_its_look():
-    """Pins the sheets as 1.04 writes them: header, format, widths and rows."""
+    """Pins the sheets as 1.05 writes them: header, format, widths and rows."""
     output = sds.run(
         _upload(_sds_workbook(), "STUDY01-SDS.xlsx"),
         validation=_upload(_validation_report(), "validation.csv"),
     )
 
     workbook = load_workbook(io.BytesIO(output.data))
-    assert workbook.sheetnames == ["Form Definition Review", "Validation Review"]
+    assert workbook.sheetnames == [
+        "Form Definition Review",
+        "Study Setup Review",
+        "Validation Review",
+    ]
     assert _look(workbook["Form Definition Review"]) == {
         "header": [
             "Form Label",
@@ -348,6 +728,15 @@ def test_the_review_workbook_keeps_its_look():
         ],
         "styled rows": {False},
     }
+    assert _look(workbook["Study Setup Review"]) == {
+        "header": ["SDS Sheet", "Setting", "Type of Error", "Details"],
+        "header formats": {BLUE_HEADER},
+        "header height": 40,
+        # The settings' names run past column B's 30, so Details repeats them.
+        "widths": {"A": (1, 3, 30.7109375), "D": (4, 4, 50.0)},
+        "rows": SETUP_FINDINGS,
+        "styled rows": {False},
+    }
     assert _look(workbook["Validation Review"]) == {
         "header": ["Category", "Section", "Error Name", "Description", "Object"],
         "header formats": {BLUE_HEADER},
@@ -400,6 +789,35 @@ def test_a_blank_external_id_is_listed():
     assert details["Item Group Name and External ID mismatch"] == (
         "Item Group Name: IG_NS_DM | External ID:blank"
     )
+
+
+def test_an_sds_without_the_setup_sheets_is_still_reviewed():
+    sheets = _sheets_of(_sds_workbook())
+    for name in SETUP_SHEETS:
+        del sheets[name]
+
+    output = sds.run(_upload(_workbook(sheets), "STUDY01-SDS.xlsx"))
+
+    setup = load_workbook(io.BytesIO(output.data))["Study Setup Review"]
+    assert _findings(output) == _findings(
+        sds.run(_upload(_sds_workbook(), "STUDY01-SDS.xlsx"))
+    )
+    assert [row[3] for row in _rows(setup)] == [
+        "The SDS has no Study Settings sheet",
+        "The SDS has no Review Plans sheet",
+        "The SDS has no Rules sheet",
+    ]
+
+
+def test_setup_text_pandas_would_read_as_missing_stays_text():
+    """A statement of "NA" is one: pandas alone would make it blank."""
+    sheets = _sheets_of(_sds_workbook())
+    sheets["Study Settings"]["Value"] = sheets["Study Settings"]["Value"].fillna("NA")
+
+    output = sds.run(_upload(_workbook(sheets), "STUDY01-SDS.xlsx"))
+
+    setup = load_workbook(io.BytesIO(output.data))["Study Setup Review"]
+    assert _rows(setup) == SETUP_FINDINGS[1:]
 
 
 def test_a_validation_file_that_isnt_raves_report_says_so():
@@ -534,6 +952,22 @@ def test_the_schedule_shell_review_has_its_own_sheet():
     assert look["widths"]["A"] == (1, 3, 30.7109375)
     assert look["rows"] == [MONTH_6_NOT_DYNAMIC]
     assert look["styled rows"] == {False}
+
+
+def test_the_schedule_review_leaves_the_forms_and_study_setup_out():
+    """An SDS with all of them: the switch picks what's reviewed."""
+    sheets = _sheets_of(_sds_workbook())
+    sheets["Schedule - Tree"] = _schedule_tree()
+    sds_file = _workbook(sheets)
+
+    shell = sds.run(_upload(sds_file, "STUDY01-SDS.xlsx"), schedule_only=True)
+    forms = sds.run(_upload(sds_file, "STUDY01-SDS.xlsx"))
+
+    assert load_workbook(io.BytesIO(shell.data)).sheetnames == ["Schedule Review"]
+    assert load_workbook(io.BytesIO(forms.data)).sheetnames == [
+        "Form Definition Review",
+        "Study Setup Review",
+    ]
 
 
 def test_the_schedule_review_reads_medidatas_zip_and_raves_report():

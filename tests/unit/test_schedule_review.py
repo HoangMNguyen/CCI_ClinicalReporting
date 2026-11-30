@@ -9,11 +9,14 @@ NONE = float("nan")
 
 
 def _group(label, name, *, type="EDC", rule="", external_id=None, **cells):
-    """A group row of the Schedule - Tree sheet."""
+    """A group row of the Schedule - Tree sheet (an Unscheduled one repeats)."""
+    unscheduled = type == "Unscheduled"
     return {
         schedule.GROUP: label,
         schedule.GROUP_NAME: name,
         schedule.TYPE: type,
+        schedule.REPEATS: "Yes" if unscheduled else "No",
+        schedule.REPEAT_MAXIMUM: "999" if unscheduled else "",
         schedule.DYNAMIC_RULE: rule,
         schedule.EXTERNAL_ID: name if external_id is None else external_id,
         **cells,
@@ -241,6 +244,69 @@ def test_the_first_scheduled_group_is_not_dynamic():
 
 
 @pytest.mark.parametrize(
+    ("repeats", "maximum", "shown"),
+    [
+        ("Yes", "1", "Repeats: Yes | Repeat Maximum: 1"),
+        ("Yes", "", "Repeats: Yes | Repeat Maximum: blank"),
+        ("No", "", "Repeats: No | Repeat Maximum: blank"),
+        ("No", "999", "Repeats: No | Repeat Maximum: 999"),
+        ("Yes", "inf", "Repeats: Yes | Repeat Maximum: inf"),
+    ],
+)
+def test_an_unscheduled_group_repeats(repeats, maximum, shown):
+    once = _group(
+        "Unscheduled Visit",
+        "eg_UNSCE",
+        type="Unscheduled",
+        **{schedule.REPEATS: repeats, schedule.REPEAT_MAXIMUM: maximum},
+    )
+
+    assert _review(once, _event(once, "Unscheduled Visit", "ev_UNSCE")) == [
+        [
+            "Unscheduled Visit",
+            "n/a",
+            "Unscheduled Event Group does not repeat",
+            f"Event Group Name: eg_UNSCE | {shown}",
+        ]
+    ]
+
+
+@pytest.mark.parametrize("maximum", ["2", "5", "999", "999.0", " 7 "])
+def test_an_unscheduled_group_that_can_be_added_twice_or_more_passes(maximum):
+    repeat = _group(
+        "Repeat Visit",
+        "eg_RPT",
+        type="Unscheduled",
+        **{schedule.REPEAT_MAXIMUM: maximum},
+    )
+
+    assert _review(repeat, _event(repeat, "Repeat Visit", "ev_RPT")) == []
+
+
+def test_a_group_that_does_not_repeat_says_so_before_its_other_findings():
+    once = _group(
+        "Unscheduled Visit",
+        "eg_UNSCE",
+        type="Unscheduled",
+        external_id="eg_UNS",
+        **{schedule.REPEAT_MAXIMUM: "1"},
+    )
+
+    kinds = [
+        row[2] for row in _review(once, _event(once, "Unscheduled Visit", "ev_UNSCE"))
+    ]
+
+    assert kinds == [
+        "Unscheduled Event Group does not repeat",
+        "Event Group Name and External ID not matching",
+    ]
+
+
+def test_a_scheduled_group_needn_t_repeat():
+    assert _review(STATUS, _event(STATUS, "Subject Status", "ev_STATUS")) == []
+
+
+@pytest.mark.parametrize(
     "group", [FOLLOW_UP, _group("Repeat Visit", "eg_RPT", type="Unscheduled")]
 )
 def test_each_event_of_a_group_of_several_is_dynamic(group):
@@ -455,6 +521,119 @@ def test_a_group_with_a_blank_label_is_still_a_group():
             "Event Group:  | Event: Screening",
         ],
     ]
+
+
+def _order_findings(*forms):
+    """The "Forms not in order" details for an event with *forms*, in order."""
+    event = _event(STATUS, "Subject Status", "ev_STATUS")
+    rows = [STATUS, event, *(_form(event, form) for form in forms)]
+    return [row[3] for row in _review(*rows) if row[2] == "Forms not in order"]
+
+
+def test_forms_in_cci_order_pass():
+    assert (
+        _order_findings(
+            "Unscheduled Clinical Evaluations Prompt",
+            "Adverse Event Confirmation",
+            "Adverse Event",
+            "Disease Progression/Relapse",
+            "Physical Exam",
+        )
+        == []
+    )
+
+
+def test_forms_out_of_order_say_the_order_expected():
+    assert _order_findings(
+        "Study Visit for Long-Term Follow-up",
+        "Research Specimen Collection",
+        "Physical Exam",
+    ) == [
+        "Event Name: ev_STATUS | Expected: Physical Exam, Research Specimen "
+        "Collection, Study Visit for Long-Term Follow-up"
+    ]
+
+
+def test_a_prompt_form_comes_first():
+    """ "Prompt" anywhere among its words, as in "... Prompt - NHL/CLL"."""
+    assert _order_findings(
+        "Adverse Event", "Unscheduled Disease Assessments Prompt - NHL/CLL"
+    ) == [
+        "Event Name: ev_STATUS | Expected: Unscheduled Disease Assessments Prompt"
+        " - NHL/CLL, Adverse Event"
+    ]
+
+
+def test_a_confirmation_comes_just_before_its_form():
+    assert _order_findings(
+        "Protocol-Defined Adverse Event", "Protocol-Defined Adverse Event Confirmation"
+    ) == [
+        "Event Name: ev_STATUS | Expected: Protocol-Defined Adverse Event "
+        "Confirmation, Protocol-Defined Adverse Event"
+    ]
+
+
+def test_a_confirmation_without_its_form_sorts_as_itself():
+    """No "Adverse Event" here, so its Confirmation sorts after "Assessment"."""
+    assert (
+        _order_findings("Adverse Event Assessment", "Adverse Event Confirmation") == []
+    )
+
+
+def test_form_order_ignores_case_punctuation_and_spaces():
+    assert _order_findings("Amylase/Lipase", "Amylase, Lipase - Cohort B") == []
+    assert _order_findings(" Physical  Exam", "adverse event") == [
+        "Event Name: ev_STATUS | Expected: adverse event, Physical Exam"
+    ]
+
+
+def test_form_order_compares_numbers_as_numbers():
+    assert _order_findings("Cycle 2 Visit", "Cycle 10 Visit") == []
+    assert _order_findings("Cycle 10 Visit", "Cycle 2 Visit") == [
+        "Event Name: ev_STATUS | Expected: Cycle 2 Visit, Cycle 10 Visit"
+    ]
+    # Digits on letters too.
+    assert _order_findings("CD4 Count", "CD19 Expression") == []
+
+
+def test_each_event_s_forms_are_ordered_on_their_own():
+    """In order in each event, though not if the two lists were one."""
+    month_3 = _event(FOLLOW_UP, "Month 3", "ev_FUPM3", rule="S_ADDEV_FUPM3")
+    month_6 = _event(FOLLOW_UP, "Month 6", "ev_FUPM6", rule="S_ADDEV_FUPM6")
+    rows = [
+        STATUS,
+        _event(STATUS, "Subject Status", "ev_STATUS"),
+        FOLLOW_UP,
+        month_3,
+        _form(month_3, "Study Visit"),
+        month_6,
+        _form(month_6, "Physical Exam"),
+        _form(month_6, "Study Visit"),
+    ]
+
+    assert _review(*rows) == []
+
+
+def test_form_order_comes_before_the_naming_findings():
+    event = _event(STATUS, "Subject Status", "STATUS")
+    rows = [STATUS, event, _form(event, "Study Visit"), _form(event, "Physical Exam")]
+
+    kinds = [row[2] for row in _review(*rows, check_naming=True)]
+
+    assert kinds[-2:] == ["Forms not in order", "Wrong Event Name"]
+
+
+@pytest.mark.parametrize(
+    "forms",
+    [
+        (),
+        ("Physical Exam",),
+        ("Physical Exam", "Physical-Exam"),
+        ("Physical-Exam", "Physical Exam"),
+    ],
+)
+def test_form_order_has_nothing_to_say_about_one_form_or_equal_ones(forms):
+    assert _order_findings(*forms) == []
 
 
 def test_events_belong_to_the_group_row_above_them():

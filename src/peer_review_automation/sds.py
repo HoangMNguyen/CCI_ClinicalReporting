@@ -3,9 +3,9 @@
 :func:`run` reads the SDS (Medidata's ZIP, or the workbook in it) and, if
 given, Rave's validation report (its ZIP, or the CSV in it), and returns the
 review workbook (:class:`clinical_reporting.workflow.OutputFile`).
-:class:`SDSData` checks the forms; with ``schedule_only``,
-:mod:`peer_review_automation.schedule` checks the schedule's shell instead.
-Nothing here touches Qt or a folder.
+:class:`SDSData` checks the forms and :mod:`peer_review_automation.study_setup`
+the study setup; with ``schedule_only``, :mod:`peer_review_automation.schedule`
+checks the schedule's shell instead. Nothing here touches Qt or a folder.
 """
 
 import io
@@ -24,12 +24,16 @@ from clinical_reporting.workflow import (
     named_output,
     reading_input,
 )
-from peer_review_automation import schedule
+from peer_review_automation import schedule, study_setup
 
 #: What the messages call this workflow (in the middle of a sentence).
 WORKFLOW = "the SDS review"
 #: The SDS workbook's sheets the review reads (a list: pandas reads them all).
 SDS_SHEETS = ["Form Definitions", "Codelists"]
+#: Columns read as text even when the rest isn't, so a code such as 4 stays
+#: "4" (not 4.0) to compare with a Controlling Item Value. (A code of "NA",
+#: "N/A" or "None" still reads as blank, as pandas reads every column.)
+CODE_COLUMNS = {"Choice Code": str, "Controlling Item Values": str}
 #: In the name of the SDS workbook in Medidata's ZIP (not of a Diff's).
 SDS_NAME_PART = "Design_Specifications"
 #: The validation report's columns the review keeps.
@@ -127,16 +131,22 @@ def _sds_workbook_in(sds_workbook) -> io.BytesIO:
     )
 
 
-def read_sds(sds_workbook, sheets=SDS_SHEETS, *, as_text: bool = False) -> dict:
+def read_sds(
+    sds_workbook, sheets=SDS_SHEETS, *, as_text: bool = False, optional=()
+) -> dict:
     """The SDS workbook's *sheets*, as DataFrames by sheet name.
 
     *sds_workbook* is Medidata's SDS ZIP or the workbook in it. By default
     the Form Definitions and Codelists sheets are read. With *as_text* every
     cell is read as text and a blank one as "" (pandas would otherwise turn
-    text such as "None" or "NA" into NaN).
+    text such as "None" or "NA" into NaN); without, only
+    :data:`CODE_COLUMNS` are. The *optional* sheets the workbook has (and
+    *sheets* hasn't) are read too, always as text; one it doesn't have is
+    left out.
     """
     sheets = list(sheets)
-    options = {"dtype": str, "keep_default_na": False} if as_text else {}
+    text = {"dtype": str, "keep_default_na": False}
+    options = text if as_text else {"dtype": CODE_COLUMNS}
     # Reading a workbook, pandas' ValueError and ImportError (an old .xls, or
     # a password-protected workbook) can only mean the file isn't one it reads.
     with reading_input(
@@ -153,7 +163,13 @@ def read_sds(sds_workbook, sheets=SDS_SHEETS, *, as_text: bool = False) -> dict:
                     f"{file_name_of(sds_workbook, 'The file')} has no "
                     f"{' or '.join(missing)} sheet, so it isn't an SDS workbook."
                 )
-            return workbook.parse(sheet_name=sheets, **options)
+            read = workbook.parse(sheet_name=sheets, **options)
+            present = [
+                sheet for sheet in optional if sheet in names and sheet not in sheets
+            ]
+            if present:
+                read.update(workbook.parse(sheet_name=present, **text))
+            return read
 
 
 def read_schedule(sds_workbook) -> pd.DataFrame:
@@ -285,27 +301,24 @@ def run(
     *sds_workbook* (Medidata's SDS ZIP, or the workbook in it) and
     *validation* (Rave's validation report, its ZIP or the CSV in it;
     optional) are paths or file-like objects. With *check_naming* the naming
-    conventions are checked too. With *schedule_only* only the shell of the
-    schedule is reviewed (its event groups and events, see
-    :mod:`peer_review_automation.schedule`), not the forms. The workbook is
+    conventions are checked too. The forms and the study setup (see
+    :mod:`peer_review_automation.study_setup`) are reviewed; with
+    *schedule_only*, only the shell of the schedule is (its event groups and
+    events, see :mod:`peer_review_automation.schedule`). The workbook is
     named *file_name* (or :func:`default_file_name`) plus the date and time.
     Raises :class:`~clinical_reporting.workflow.WorkflowInputError` when a
     file is gone or isn't what the review reads.
     """
-    buffer = io.BytesIO()
     if schedule_only:
         tree = read_schedule(sds_workbook)
         report = read_validation(validation) if validation else None
         findings = schedule.review_schedule(tree, check_naming=check_naming)
         review_sheets = {schedule.REVIEW_SHEET: findings}
-        if report is not None:
-            review_sheets[VALIDATION_SHEET] = review_validation(report)
-        write_review(buffer, review_sheets)
     else:
-        sheets = read_sds(sds_workbook)
+        sheets = read_sds(sds_workbook, optional=study_setup.SETUP_SHEETS)
         report = read_validation(validation) if validation else None
         try:
-            review = SDSData(check_naming, sheets, report)
+            findings = SDSData(check_naming, sheets).findings()
         except KeyError as exc:
             # The checks read the columns they need as they go (some only for
             # some rows), so a missing one shows up here.
@@ -316,12 +329,34 @@ def run(
                 f"column in its {' or '.join(SDS_SHEETS)} sheet, which {WORKFLOW} "
                 "reads."
             ) from exc
-        review.output(buffer)
+        review_sheets = {
+            FORMS_SHEET: findings,
+            study_setup.REVIEW_SHEET: study_setup.review_setup(sheets),
+        }
+    if report is not None:
+        review_sheets[VALIDATION_SHEET] = review_validation(report)
+    buffer = io.BytesIO()
+    write_review(buffer, review_sheets)
     return named_output(
         buffer.getvalue(),
         file_name=file_name,
         default_name=default_file_name(sds_workbook),
     )
+
+
+def _text(value) -> str:
+    """A cell as text with no spaces round it ("" for an empty cell)."""
+    return "" if pd.isnull(value) else str(value).strip()
+
+
+def _share_marker(name) -> str:
+    """The YS/NS marker of a CCI name: the part after its type prefix.
+
+    "CL_YS_YH_AETRT_cl_NS_TCELLTX1" gives "YS" (a marker in a codelist part
+    doesn't count); a name with no "_" gives "".
+    """
+    parts = str(name).split("_")
+    return parts[1] if len(parts) > 1 else ""
 
 
 def _or_blank(value) -> str:
@@ -333,24 +368,28 @@ def _or_blank(value) -> str:
 
 
 class SDSData:
-    """The findings of the SDS checks (:attr:`errorList`), and their workbook."""
+    """The findings of the form checks (:attr:`errorList`, :meth:`findings`)."""
 
-    def __init__(self, nameCheck, sds_sheets, val_df=None):
-        """Check *sds_sheets* (:func:`read_sds`); with *nameCheck* the naming too.
-
-        *val_df* is Rave's validation report (:func:`read_validation`), or None.
-        """
+    def __init__(self, nameCheck, sds_sheets):
+        """Check *sds_sheets* (:func:`read_sds`); with *nameCheck* the naming too."""
         self.SDSAllData = sds_sheets
         self.errorList = []
         self.df = self.SDSAllData["Form Definitions"]
         self.df1 = self.SDSAllData["Codelists"]
+        # For the Controlling Item Values: each item's codelist (by
+        # "<item group>.<item>") and each codelist's codes (hidden ones too).
+        self.codelistOfItem = {
+            f"{_text(group)}.{_text(item)}": _text(codelist)
+            for group, item, codelist in zip(
+                self.df["Item Group Name"], self.df["Item Name"], self.df["Codelist"]
+            )
+            if _text(item) and _text(codelist)
+        }
+        self.codesOfCodelist = {}
+        for name, code in zip(self.df1["Name"], self.df1["Choice Code"]):
+            if _text(name) and _text(code):
+                self.codesOfCodelist.setdefault(_text(name), set()).add(_text(code))
         self.APR(nameCheck)
-        self.has_validation = val_df is not None
-        if val_df is not None:
-            self.validation(val_df)
-
-    def validation(self, val_df):
-        self.val_df = review_validation(val_df)
 
     def APR(self, nameCheck=False):
         df = self.df
@@ -470,6 +509,7 @@ class SDSData:
                                 ),
                             ]
                         )
+                self.controllingValueCheck(i)
                 if nameCheck:
                     self.itemNameCheck(i)
 
@@ -519,8 +559,49 @@ class SDSData:
                         ]
                     )
 
+                self.controllingValueCheck(i)
                 if nameCheck:
                     self.itemGroupNameCheck(i)
+
+    def controllingValueCheck(self, i):
+        """Flag Controlling Item Values not among the controller's codes.
+
+        Row *i* is an item's or an item group's; the controller is the item
+        "<item group>.<item>" and its codes those of its codelist.
+        """
+        df = self.df
+        controller = _text(df.loc[i, "Controlling Item"])
+        values = _text(df.loc[i, "Controlling Item Values"])
+        if "." not in controller or not values:
+            return
+        group, item = (part.strip() for part in controller.rsplit(".", 1))
+        codelist = self.codelistOfItem.get(f"{group}.{item}")
+        if not codelist:  # Not an item of this SDS, or not a codelist item.
+            return
+        codes = self.codesOfCodelist.get(codelist, set())
+        stripped = (value.strip() for value in values.split(","))
+        missing = [value for value in stripped if value and value not in codes]
+        if not missing:
+            return
+        if pd.isnull(df.loc[i, "Item Name"]):
+            label, name = "n/a", "Item Group Name: " + df.loc[i, "Item Group Name"]
+        else:
+            label, name = df.loc[i, "Label"], "Item Name: " + df.loc[i, "Item Name"]
+        self.errorList.append(
+            [
+                df.loc[i, "Form Label"],
+                df.loc[i, "Item Group Label"],
+                label,
+                "Controlling Item Value not in codelist",
+                name
+                + " | Controlling Item: "
+                + controller
+                + " | not in "
+                + codelist
+                + ": "
+                + ", ".join(missing),
+            ]
+        )
 
     def itemNameCheck(self, i):
         df = self.df
@@ -695,7 +776,7 @@ class SDSData:
                     .drop_duplicates()
                 )
                 if count_cl > 1:
-                    if "_YS_" not in df.loc[i, "Codelist"]:
+                    if _share_marker(df.loc[i, "Codelist"]) != "YS":
                         self.errorList.append(
                             [
                                 df.loc[i, "Form Label"],
@@ -708,7 +789,7 @@ class SDSData:
                             ]
                         )
                 elif count_cl == 1:
-                    if "_NS_" not in df.loc[i, "Codelist"]:
+                    if _share_marker(df.loc[i, "Codelist"]) != "NS":
                         self.errorList.append(
                             [
                                 df.loc[i, "Form Label"],
@@ -751,29 +832,27 @@ class SDSData:
                         ]
                     )
 
-        # check YS/NS
-        count_items = len(
-            df.loc[
-                df["Item Name"].str.contains(
-                    "^" + df.loc[i, "Item Name"] + "$", na=False
-                )
-            ]
-        )
-        if count_items > 1:
-            if "_YS_" not in df.loc[i, "Item Name"]:
-                self.errorList.append(
-                    [
-                        df.loc[i, "Form Label"],
-                        df.loc[i, "Item Group Label"],
-                        df.loc[i, "Label"],
-                        "Shared item named as NS or missing YS",
-                        "Item Name:"
-                        + df.loc[i, "Item Name"]
-                        + " is shared {} times".format(count_items),
-                    ]
-                )
-        elif count_items == 1:
-            if "_NS_" not in df.loc[i, "Item Name"]:
+        # check YS/NS: an item in more than one item group is shared; reused
+        # across forms in the same item group, it isn't. Listed once per item,
+        # on its first row.
+        groups = df.loc[df["Item Name"] == df.loc[i, "Item Name"], "Item Group Name"]
+        if groups.index[0] == i:
+            count_items = groups.nunique()
+            if count_items > 1:
+                if _share_marker(df.loc[i, "Item Name"]) != "YS":
+                    self.errorList.append(
+                        [
+                            df.loc[i, "Form Label"],
+                            df.loc[i, "Item Group Label"],
+                            df.loc[i, "Label"],
+                            "Shared item named as NS or missing YS",
+                            "Item Name:"
+                            + df.loc[i, "Item Name"]
+                            + " is shared {} times".format(count_items),
+                        ]
+                    )
+            # One item group, or none named: not shared.
+            elif _share_marker(df.loc[i, "Item Name"]) != "NS":
                 self.errorList.append(
                     [
                         df.loc[i, "Form Label"],
@@ -912,7 +991,7 @@ class SDSData:
             ]
         )
         if count_ig > 1:
-            if "_YS_" not in df.loc[i, "Item Group Name"]:
+            if _share_marker(df.loc[i, "Item Group Name"]) != "YS":
                 self.errorList.append(
                     [
                         df.loc[i, "Form Label"],
@@ -925,7 +1004,7 @@ class SDSData:
                     ]
                 )
         elif count_ig == 1:
-            if "_NS_" not in df.loc[i, "Item Group Name"]:
+            if _share_marker(df.loc[i, "Item Group Name"]) != "NS":
                 self.errorList.append(
                     [
                         df.loc[i, "Form Label"],
@@ -952,9 +1031,9 @@ class SDSData:
                 ]
             )
 
-    def output(self, target):
-        """Write the findings workbook to *target* (a path or a binary file)."""
-        output_df = pd.DataFrame(
+    def findings(self) -> pd.DataFrame:
+        """The findings, one row each, as the Form Definition Review lists them."""
+        return pd.DataFrame(
             self.errorList,
             columns=[
                 "Form Label",
@@ -964,7 +1043,3 @@ class SDSData:
                 "Details",
             ],
         )
-        sheets = {FORMS_SHEET: output_df}
-        if self.has_validation:
-            sheets[VALIDATION_SHEET] = self.val_df
-        write_review(target, sheets)
