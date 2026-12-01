@@ -24,12 +24,14 @@ from clinical_reporting.workflow import (
     named_output,
     reading_input,
 )
-from peer_review_automation import schedule, study_setup
+from peer_review_automation import schedule, spaces, study_setup
 
 #: What the messages call this workflow (in the middle of a sentence).
 WORKFLOW = "the SDS review"
 #: The SDS workbook's sheets the review reads (a list: pandas reads them all).
 SDS_SHEETS = ["Form Definitions", "Codelists"]
+#: The units' codelists, read when the SDS has the sheet (for their spaces).
+UNIT_CODELISTS_SHEET = "Unit Codelists"
 #: Columns read as text even when the rest isn't, so a code such as 4 stays
 #: "4" (not 4.0) to compare with a Controlling Item Value. (A code of "NA",
 #: "N/A" or "None" still reads as blank, as pandas reads every column.)
@@ -315,7 +317,9 @@ def run(
         findings = schedule.review_schedule(tree, check_naming=check_naming)
         review_sheets = {schedule.REVIEW_SHEET: findings}
     else:
-        sheets = read_sds(sds_workbook, optional=study_setup.SETUP_SHEETS)
+        sheets = read_sds(
+            sds_workbook, optional=[*study_setup.SETUP_SHEETS, UNIT_CODELISTS_SHEET]
+        )
         report = read_validation(validation) if validation else None
         try:
             findings = SDSData(check_naming, sheets).findings()
@@ -359,6 +363,26 @@ def _share_marker(name) -> str:
     return parts[1] if len(parts) > 1 else ""
 
 
+def _codelist_parts(sheet) -> dict:
+    """A codelists sheet's codelists, by name: (first row, [choice rows]).
+
+    A codelist's first row has its Name and External ID; a choice row has a
+    Choice Code or Choice Label. Empty for a sheet the SDS doesn't have, or
+    one without Name and Choice Label columns.
+    """
+    parts = {}
+    if sheet is None or not {"Name", "Choice Label"} <= set(sheet.columns):
+        return parts
+    for row in sheet.to_dict("records"):
+        name = _text(row["Name"])
+        if not name:
+            continue
+        _, choices = parts.setdefault(name, (row, []))
+        if _text(row.get("Choice Code")) or _text(row["Choice Label"]):
+            choices.append(row)
+    return parts
+
+
 def _or_blank(value) -> str:
     """*value* as a finding's details show it.
 
@@ -389,12 +413,21 @@ class SDSData:
         for name, code in zip(self.df1["Name"], self.df1["Choice Code"]):
             if _text(name) and _text(code):
                 self.codesOfCodelist.setdefault(_text(name), set()).add(_text(code))
+        # The forms, item groups, items and codelists already checked for
+        # stray spaces (each once, on its first row or first item).
+        self.spacesChecked = set()
+        # Each codelist and unit codelist, by name, for those checks.
+        self.codelistParts = {
+            "Codelist": _codelist_parts(self.df1),
+            "Unit Codelist": _codelist_parts(sds_sheets.get(UNIT_CODELISTS_SHEET)),
+        }
         self.APR(nameCheck)
 
     def APR(self, nameCheck=False):
         df = self.df
         df1 = self.df1
         for i in range(len(df)):
+            self.formSpacesCheck(i)
             # check Item
             ## check if it's item name not null
             if not pd.isnull(df.loc[i, "Item Name"]):
@@ -510,6 +543,8 @@ class SDSData:
                             ]
                         )
                 self.controllingValueCheck(i)
+                self.itemSpacesCheck(i)
+                self.codelistSpacesCheck(i)
                 if nameCheck:
                     self.itemNameCheck(i)
 
@@ -560,6 +595,7 @@ class SDSData:
                     )
 
                 self.controllingValueCheck(i)
+                self.itemGroupSpacesCheck(i)
                 if nameCheck:
                     self.itemGroupNameCheck(i)
 
@@ -602,6 +638,123 @@ class SDSData:
                 + ", ".join(missing),
             ]
         )
+
+    def formSpacesCheck(self, i):
+        """Flag stray spaces in row *i*'s form, if this is the form's first row.
+
+        Its Form Label, Form Short Label and Form Name. A form is told apart
+        by its name, or by its label when it has no Form Name.
+        """
+        df = self.df
+        name = _text(self._cell(i, "Form Name"))
+        key = ("form", name) if name else ("form label", _text(df.loc[i, "Form Label"]))
+        if key in self.spacesChecked:
+            return
+        self.spacesChecked.add(key)
+        self.spaceFindings(
+            i,
+            ["n/a", "n/a"],
+            labels=self._cells(i, "Form Label", "Form Short Label"),
+            names=self._cells(i, "Form Name"),
+            prefix=f"Form Name: {spaces.shown(name)} | " if name else "",
+        )
+
+    def itemGroupSpacesCheck(self, i):
+        """Flag stray spaces in row *i*'s item group, on its first header row.
+
+        Its Item Group Label, Item Group Name and External ID.
+        """
+        df = self.df
+        name = _text(df.loc[i, "Item Group Name"])
+        if ("item group", name) in self.spacesChecked:
+            return
+        self.spacesChecked.add(("item group", name))
+        self.spaceFindings(
+            i,
+            [df.loc[i, "Item Group Label"], "n/a"],
+            labels=self._cells(i, "Item Group Label"),
+            names=self._cells(i, "Item Group Name", "External ID"),
+            prefix=f"Item Group Name: {spaces.shown(name)} | ",
+        )
+
+    def itemSpacesCheck(self, i):
+        """Flag stray spaces in row *i*'s item, on its first row.
+
+        Its Label, Short Label, Item Name and External ID; an item is told
+        apart by its item group and name.
+        """
+        df = self.df
+        name = _text(df.loc[i, "Item Name"])
+        key = ("item", _text(df.loc[i, "Item Group Name"]), name)
+        if key in self.spacesChecked:
+            return
+        self.spacesChecked.add(key)
+        self.spaceFindings(
+            i,
+            [df.loc[i, "Item Group Label"], df.loc[i, "Label"]],
+            labels=self._cells(i, "Label", "Short Label"),
+            names=self._cells(i, "Item Name", "External ID"),
+            prefix=f"Item Name: {spaces.shown(name)} | ",
+        )
+
+    def codelistSpacesCheck(self, i):
+        """Flag stray spaces in row *i*'s codelist and unit codelist.
+
+        Each on the first item that uses it: every choice label (one finding
+        per choice), then the codelist's Name and External ID (shown as the
+        "Codelist External ID", not to be taken for the item's own).
+        """
+        df = self.df
+        columns = [df.loc[i, "Item Group Label"], df.loc[i, "Label"]]
+        for column in ("Codelist", "Unit Codelist"):
+            name = _text(self._cell(i, column))
+            if not name or (column, name) in self.spacesChecked:
+                continue
+            self.spacesChecked.add((column, name))
+            first, choices = self.codelistParts[column].get(name, (None, []))
+            for choice in choices:
+                code = _text(choice.get("Choice Code")) or "blank"
+                self.spaceFindings(
+                    i,
+                    columns,
+                    labels=[("Choice Label", choice.get("Choice Label"))],
+                    names=[],
+                    prefix=f"{column}: {spaces.shown(name)} | Choice Code: {code} | ",
+                )
+            if first is not None:
+                self.spaceFindings(
+                    i,
+                    columns,
+                    labels=[],
+                    names=[
+                        (column, first.get("Name")),
+                        (f"{column} External ID", first.get("External ID")),
+                    ],
+                    prefix="",
+                )
+
+    def spaceFindings(self, i, columns, labels, names, prefix):
+        """Add row *i*'s findings for one object's stray spaces.
+
+        *columns* fill its Item Group Label and Item cells; *labels*, *names*
+        and *prefix* are passed to :func:`peer_review_automation.spaces.findings`.
+        """
+        for kind, details in spaces.findings(labels, names, prefix):
+            self.errorList.append(
+                [self.df.loc[i, "Form Label"], *columns, kind, details]
+            )
+
+    def _cell(self, i, column):
+        """Row *i*'s *column*, or None when the sheet has no such column."""
+        return self.df.loc[i, column] if column in self.df.columns else None
+
+    def _cells(self, i, *columns):
+        """Row *i*'s (column, value) pairs, for the *columns* the sheet has."""
+        return [
+            (column, self._cell(i, column))
+            for column in columns
+            if column in self.df.columns
+        ]
 
     def itemNameCheck(self, i):
         df = self.df

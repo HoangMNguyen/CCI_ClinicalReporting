@@ -26,7 +26,8 @@ existing file.
 
 ### Form checks ("Form Definition Review" sheet)
 
-The SDS's `Form Definitions` and `Codelists` sheets are checked for:
+The SDS's `Form Definitions` and `Codelists` sheets (and `Unit Codelists`,
+when it has one) are checked for:
 
 - Item names longer than 32 characters.
 - Fields not marked Required (excluding Label/Boolean types).
@@ -37,6 +38,12 @@ The SDS's `Form Definitions` and `Codelists` sheets are checked for:
   of visible options.
 - Controlling Item Values that aren't codes in the controlling item's
   codelist (a hidden code counts), on items and item groups.
+- Stray spaces, tabs and other white space (see
+  [Stray spaces](#stray-spaces-both-reviews)) in each form's label, Short
+  Label and name, on its first row; each item group's label, name and
+  External ID, on its first row; each item's label, Short Label, name and
+  External ID, once per item group; and each codelist's and unit codelist's
+  choice labels, name and External ID, on the first item that uses it.
 - Optional naming-convention checks via the switch:
   - `CL_`/`DT_`/`NM_`/`TX_`/... prefixes and help-text `YH`/`NH` markers;
   - label and item group names: `NA` as the 7th and 8th letters, item
@@ -68,7 +75,8 @@ reviewed; the sheet lists what's missing.
 
 With **Only review the schedule shell** on, only the SDS's `Schedule - Tree`
 sheet is read: its event groups and events, and of the forms in them only
-their order. The findings come in schedule order.
+their order and the spaces in their labels and names. The findings come in
+schedule order.
 
 - Every event has Offset Type None, Overdue Days 10 and No Future Date Yes.
   An event of Type Log needn't have Overdue Days.
@@ -81,7 +89,11 @@ their order. The findings come in schedule order.
 - Event groups' and events' External IDs match their names.
 - The event of a group of one has the group's label and, for a group named
   `eg_…`, its name with `ev_` (`eg_STATUS` → `ev_STATUS`).
-- No label has a leading, trailing or double space.
+- No stray spaces, tabs or other white space (see
+  [Stray spaces](#stray-spaces-both-reviews)) in an event group's label,
+  name and External ID, an event's label, Short Label, name and External
+  ID, or a form's label, Short Label and name (each form once, at the first
+  event that has it).
 - Each event's forms are in order: a form with the word "Prompt" in its
   label first, then A to Z by words (case and punctuation ignored, numbers
   as numbers), with "X Confirmation" just before X when the event has X.
@@ -89,6 +101,22 @@ their order. The findings come in schedule order.
   `eg_`/`ev_`, a dynamic group has the rule `S_ADDEG_` plus its name without
   "_" (`eg_LTFU` → `S_ADDEG_egLTFU`), and an event's rules start with
   `S_ADDEV_`.
+
+### Stray spaces (both reviews)
+
+Labels and names are checked for:
+
+- **Extra spaces** ("Extra spaces in label" or "... in name"): a space at the
+  start or end, or two spaces in a row. Two spaces right after a full stop,
+  colon or question mark (between sentences) are fine; three aren't.
+- **Tabs and other white space** ("Tab or other white space in label" or
+  "... in name"): a tab, line break, non-breaking space or any other white
+  space, or an invisible zero-width character, anywhere in the text. The
+  details name each one: `"Response for[tab]Extramedullary Disease"`.
+
+Each object gets one finding per type, listing each of its labels or names
+that breaks the rule. A blank cell, or one of only white space, isn't
+flagged, and help text isn't checked.
 
 ### Rave's validation report ("Validation Review" sheet)
 
@@ -126,5 +154,6 @@ src/peer_review_automation/
   app.py                       # the window: one WorkflowPage
   sds.py                       # run(): reads the inputs, checks the forms, writes the workbook; Qt-free
   schedule.py                  # the schedule shell checks; Qt-free
+  spaces.py                    # the stray-space rules both reviews use; Qt-free
   study_setup.py               # the study setup checks; Qt-free
 ```

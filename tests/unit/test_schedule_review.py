@@ -41,11 +41,13 @@ def _event(group, label, name, *, type="EDC", rule="", short_label=None, **cells
     }
 
 
-def _form(event, form):
-    """A form row under *event*: not part of the shell, never reviewed."""
+def _form(event, form, *, name="", short_label=None):
+    """A form row under *event*: only its order and its spaces are reviewed."""
     return {
         **event,
         schedule.FORM: form,
+        schedule.FORM_NAME: name,
+        schedule.SHORT_LABEL: form if short_label is None else short_label,
         schedule.NO_FUTURE_DATE: "",
         schedule.OVERDUE_DAYS: "",
     }
@@ -53,7 +55,8 @@ def _form(event, form):
 
 def _review(*rows, check_naming=False):
     """The findings for a sheet of *rows* (blank cells as ""), as lists."""
-    tree = pd.DataFrame(rows, columns=schedule.TREE_COLUMNS).fillna("")
+    columns = [*schedule.TREE_COLUMNS, schedule.FORM_NAME]
+    tree = pd.DataFrame(rows, columns=columns).fillna("")
     return schedule.review_schedule(tree, check_naming=check_naming).values.tolist()
 
 
@@ -387,6 +390,175 @@ def test_labels_have_no_extra_spaces_and_say_so_once_a_row():
             "Extra spaces in label",
             'Event: " Primary  Follow-up" | Short Label: " Primary  Follow-up"',
         ],
+    ]
+
+
+def test_tabs_and_other_white_space_in_labels_have_their_own_finding():
+    group = _group("Primary\tFollow-up", "eg_PFUP")
+    event = _event(group, "Primary Follow-up", "ev_PFUP", short_label="Primary\xa0FU ")
+
+    assert _review(group, event) == [
+        [
+            "Primary\tFollow-up",
+            "n/a",
+            "Tab or other white space in label",
+            'Event Group: "Primary[tab]Follow-up"',
+        ],
+        [
+            "Primary\tFollow-up",
+            "Primary Follow-up",
+            "Extra spaces in label",
+            'Short Label: "Primary[no-break space]FU "',
+        ],
+        [
+            "Primary\tFollow-up",
+            "Primary Follow-up",
+            "Tab or other white space in label",
+            'Short Label: "Primary[no-break space]FU "',
+        ],
+    ]
+
+
+def test_names_and_external_ids_with_stray_spaces_are_listed():
+    group = _group("Follow-up", "eg_FUP ", rule="S_ADDEG_egFUP")
+    event = _event(group, "Follow-up", "ev_FUP\t")
+    rows = [STATUS, _event(STATUS, "Subject Status", "ev_STATUS"), group, event]
+
+    found = [row for row in _review(*rows) if row[2].endswith(" in name")]
+
+    assert found == [
+        [
+            "Follow-up",
+            "n/a",
+            "Extra spaces in name",
+            'Event Group Name: "eg_FUP " | External ID: "eg_FUP "',
+        ],
+        [
+            "Follow-up",
+            "Follow-up",
+            "Tab or other white space in name",
+            'Event Name: "ev_FUP[tab]" | External ID: "ev_FUP[tab]"',
+        ],
+    ]
+
+
+def test_each_form_is_checked_once_at_the_first_event_that_has_it():
+    month_3 = _event(FOLLOW_UP, "Month 3", "ev_FUPM3", rule="S_ADDEV_FUPM3")
+    month_6 = _event(FOLLOW_UP, "Month 6", "ev_FUPM6", rule="S_ADDEV_FUPM6")
+    rows = [
+        STATUS,
+        _event(STATUS, "Subject Status", "ev_STATUS"),
+        FOLLOW_UP,
+        month_3,
+        _form(month_3, "ECHO-MUGA ", name="ECHO"),
+        month_6,
+        _form(month_6, "ECHO-MUGA ", name="ECHO"),
+        _form(month_6, "Vital\tSigns", name="VS", short_label="Vitals"),
+    ]
+
+    assert _review(*rows) == [
+        [
+            "Follow-up",
+            "Month 3",
+            "Extra spaces in label",
+            'Form Name: ECHO | Form: "ECHO-MUGA " | Short Label: "ECHO-MUGA "',
+        ],
+        [
+            "Follow-up",
+            "Month 6",
+            "Tab or other white space in label",
+            'Form Name: VS | Form: "Vital[tab]Signs"',
+        ],
+    ]
+
+
+def test_without_a_form_name_column_forms_are_told_apart_by_label():
+    month_3 = _event(FOLLOW_UP, "Month 3", "ev_FUPM3", rule="S_ADDEV_FUPM3")
+    month_6 = _event(FOLLOW_UP, "Month 6", "ev_FUPM6", rule="S_ADDEV_FUPM6")
+    rows = [
+        STATUS,
+        _event(STATUS, "Subject Status", "ev_STATUS"),
+        FOLLOW_UP,
+        month_3,
+        _form(month_3, "ECHO-MUGA "),
+        month_6,
+        _form(month_6, "ECHO-MUGA "),
+    ]
+    tree = pd.DataFrame(rows, columns=schedule.TREE_COLUMNS).fillna("")
+
+    assert schedule.review_schedule(tree).values.tolist() == [
+        [
+            "Follow-up",
+            "Month 3",
+            "Extra spaces in label",
+            'Form: "ECHO-MUGA " | Short Label: "ECHO-MUGA "',
+        ]
+    ]
+
+
+def test_a_form_in_two_groups_is_checked_once_in_the_first():
+    status = _event(STATUS, "Subject Status", "ev_STATUS")
+    month_3 = _event(FOLLOW_UP, "Month 3", "ev_FUPM3", rule="S_ADDEV_FUPM3")
+    rows = [
+        STATUS,
+        status,
+        _form(status, "Physical Exam ", name="PE"),
+        FOLLOW_UP,
+        month_3,
+        _form(month_3, "Physical Exam ", name="PE"),
+        _event(FOLLOW_UP, "Month 6", "ev_FUPM6", rule="S_ADDEV_FUPM6"),
+    ]
+
+    assert _review(*rows) == [
+        [
+            "Subject Status",
+            "Subject Status",
+            "Extra spaces in label",
+            'Form Name: PE | Form: "Physical Exam " | Short Label: "Physical Exam "',
+        ]
+    ]
+
+
+def test_a_form_with_a_blank_form_name_goes_by_its_label():
+    """The column is there but empty: no name to show, none to check."""
+    month_3 = _event(FOLLOW_UP, "Month 3", "ev_FUPM3", rule="S_ADDEV_FUPM3")
+    month_6 = _event(FOLLOW_UP, "Month 6", "ev_FUPM6", rule="S_ADDEV_FUPM6")
+    rows = [
+        STATUS,
+        _event(STATUS, "Subject Status", "ev_STATUS"),
+        FOLLOW_UP,
+        month_3,
+        _form(month_3, "ECHO-MUGA ", short_label="ECHO"),
+        month_6,
+        _form(month_6, "ECHO-MUGA ", short_label="ECHO"),
+    ]
+
+    assert _review(*rows) == [
+        ["Follow-up", "Month 3", "Extra spaces in label", 'Form: "ECHO-MUGA "']
+    ]
+
+
+def test_a_group_s_space_findings_come_after_its_checks_and_before_naming():
+    group = _group("Follow-up\t ", "FUP ", external_id="FUP\xa0")
+
+    kinds = [
+        row[2]
+        for row in _review(
+            STATUS,
+            _event(STATUS, "Subject Status", "ev_STATUS"),
+            group,
+            check_naming=True,
+        )
+    ]
+
+    assert kinds == [
+        "Event Group is not dynamic",
+        "Event Group Name and External ID not matching",
+        "Extra spaces in label",
+        "Tab or other white space in label",
+        "Extra spaces in name",
+        "Tab or other white space in name",
+        "Wrong Event Group Name",
     ]
 
 

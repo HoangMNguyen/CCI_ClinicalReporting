@@ -646,7 +646,7 @@ def test_the_validation_report_gets_its_own_sheet_without_the_ignored_errors():
 
 
 def test_the_review_workbook_keeps_its_look():
-    """Pins the sheets as 1.05 writes them: header, format, widths and rows."""
+    """Pins the sheets as 1.06 writes them: header, format, widths and rows."""
     output = sds.run(
         _upload(_sds_workbook(), "STUDY01-SDS.xlsx"),
         validation=_upload(_validation_report(), "validation.csv"),
@@ -789,6 +789,382 @@ def test_a_blank_external_id_is_listed():
     assert details["Item Group Name and External ID mismatch"] == (
         "Item Group Name: IG_NS_DM | External ID:blank"
     )
+
+
+def _spaces_sds(*forms) -> bytes:
+    """A made-up SDS that passes the form checks but for its labels and names.
+
+    Each form is (name, label, short label, [item groups]); each item group
+    is (name, label, [(item name, label, short label), ...]) of Text items.
+    """
+    rows = []
+    for form_name, form_label, form_short_label, groups in forms:
+        form = {
+            "Form Name": form_name,
+            "Form Label": form_label,
+            "Form Short Label": form_short_label,
+        }
+        for group_name, group_label, items in groups:
+            group = {
+                **form,
+                "Item Group Name": group_name,
+                "Item Group Label": group_label,
+            }
+            rows.append(
+                {
+                    **group,
+                    "External ID": group_name,
+                    "Visual Group": "Yes",
+                    "Header Visible": "Yes",
+                }
+            )
+            for item_name, label, short_label in items:
+                rows.append(
+                    {
+                        **group,
+                        "Item Name": item_name,
+                        "External ID": item_name,
+                        "Label": label,
+                        "Short Label": short_label,
+                        "Required": "Yes",
+                        "Data Type": "Text",
+                        "No Future Date": "No",
+                    }
+                )
+    columns = [*FORM_COLUMNS, "Form Name", "Form Short Label", "Short Label"]
+    return _workbook(
+        {
+            "Form Definitions": pd.DataFrame(rows, columns=columns),
+            "Codelists": pd.DataFrame(columns=["Name", "Hidden", "Choice Code"]),
+        }
+    )
+
+
+def _form_review(sds_file: bytes, *, check_naming=False) -> list:
+    output = sds.run(_upload(sds_file, "STUDY01-SDS.xlsx"), check_naming=check_naming)
+    return _rows(load_workbook(io.BytesIO(output.data))["Form Definition Review"])
+
+
+def test_a_form_s_labels_and_name_are_checked_once_on_its_first_row():
+    vitals = (
+        "IG_NS_NA_VS1",
+        "Vital Signs",
+        [("VSDAT", "Date", "Date"), ("VSTEMP", "Temperature", "Temp")],
+    )
+
+    assert _form_review(_spaces_sds(("VS ", "Vital Signs ", "Vitals\t", [vitals]))) == [
+        [
+            "Vital Signs ",
+            "n/a",
+            "n/a",
+            "Extra spaces in label",
+            'Form Name: VS | Form Label: "Vital Signs "',
+        ],
+        [
+            "Vital Signs ",
+            "n/a",
+            "n/a",
+            "Tab or other white space in label",
+            'Form Name: VS | Form Short Label: "Vitals[tab]"',
+        ],
+        ["Vital Signs ", "n/a", "n/a", "Extra spaces in name", 'Form Name: "VS "'],
+    ]
+
+
+def test_an_item_group_in_two_forms_is_checked_once():
+    medications = (
+        "IG_YS_NA_CM1",
+        " Concomitant Medication",
+        [("CMTRT", "Medication", "Medication")],
+    )
+    sds_file = _spaces_sds(
+        ("CM", "Medications", "Medications", [medications]),
+        ("CM2", "Medications 2", "Medications 2", [medications]),
+    )
+
+    assert _form_review(sds_file) == [
+        [
+            "Medications",
+            " Concomitant Medication",
+            "n/a",
+            "Extra spaces in label",
+            'Item Group Name: IG_YS_NA_CM1 | Item Group Label: " Concomitant Medication"',
+        ]
+    ]
+
+
+def test_an_item_is_checked_once_per_item_group_it_is_in():
+    """Its first form only; in another item group it's another item."""
+    label = "Response for\tExtramedullary Disease"
+    items = [("RSPDAT ", label, "Response ")]
+    first = ("IG_NS_NA_RSP1", "Response", items)
+    second = ("IG_NS_NA_RSP2", "Response 2", items)
+    sds_file = _spaces_sds(
+        ("RSP", "Response", "Response", [first, second]),
+        ("RSP2", "Response Again", "Response Again", [first]),
+    )
+
+    def item(group_label):
+        return [
+            ["Response", group_label, label, kind, details]
+            for kind, details in (
+                (
+                    "Extra spaces in label",
+                    'Item Name: RSPDAT | Short Label: "Response "',
+                ),
+                (
+                    "Tab or other white space in label",
+                    'Item Name: RSPDAT | Label: "Response for[tab]Extramedullary Disease"',
+                ),
+                (
+                    "Extra spaces in name",
+                    'Item Name: "RSPDAT " | External ID: "RSPDAT "',
+                ),
+            )
+        ]
+
+    assert _form_review(sds_file) == item("Response") + item("Response 2")
+
+
+def test_a_row_s_space_findings_come_in_their_places():
+    """The form's first, the item group's after its checks, before naming."""
+    sheets = _sheets_of(
+        _spaces_sds(("VS", "Vital Signs ", "Vitals", [("IG_YS_NA_VS1", "Vitals ", [])]))
+    )
+    sheets["Form Definitions"].loc[0, "External ID"] = "IG_X"
+
+    rows = _form_review(_workbook(sheets), check_naming=True)
+
+    assert [(row[3], row[4]) for row in rows] == [
+        ("Extra spaces in label", 'Form Name: VS | Form Label: "Vital Signs "'),
+        (
+            "Item Group Name and External ID mismatch",
+            "Item Group Name: IG_YS_NA_VS1 | External ID:IG_X",
+        ),
+        (
+            "Extra spaces in label",
+            'Item Group Name: IG_YS_NA_VS1 | Item Group Label: "Vitals "',
+        ),
+        (
+            "Not shared item group named as YS or missing NS",
+            "Item Group Name: IG_YS_NA_VS1 is not shared",
+        ),
+    ]
+
+
+def test_an_item_s_space_findings_come_after_its_checks_and_before_naming():
+    vitals = ("IG_NS_NA_VS1", "Vitals", [("VSTEMP", "Temperature ", "Temp")])
+    sheets = _sheets_of(_spaces_sds(("VS", "Vitals", "Vitals", [vitals])))
+    sheets["Form Definitions"].loc[1, "Required"] = "No"
+
+    rows = _form_review(_workbook(sheets), check_naming=True)
+
+    assert [row[3] for row in rows] == [
+        "Not Required",
+        "Extra spaces in label",
+        "Wrong Item Name for Text Item",
+        "Not shared item named as YS or missing NS",
+    ]
+
+
+def test_space_findings_come_after_the_controlling_value_check():
+    sheets = _sheets_of(_controlled_sds("5", group_values="9"))
+    sheets["Form Definitions"].loc[2, "Label"] = "Specify "
+    sheets["Form Definitions"].loc[3, "Item Group Label"] = "Adverse Event "
+
+    rows = _form_review(_workbook(sheets))
+
+    assert [
+        (row[0], row[2], row[3]) for row in rows if row[2] in ("Specify ", "n/a")
+    ] == [
+        ("End of Study", "Specify ", "Controlling Item Value not in codelist"),
+        ("End of Study", "Specify ", "Extra spaces in label"),
+        ("Adverse Event", "n/a", "Controlling Item Value not in codelist"),
+        ("Adverse Event", "n/a", "Extra spaces in label"),
+    ]
+
+
+def test_a_sheet_without_form_names_or_short_labels_is_still_checked():
+    """The form goes by its label, with no name to show or check."""
+    sheets = _sheets_of(_sds_workbook())
+    sheets["Form Definitions"]["Form Label"] = "Demographics "
+
+    rows = _form_review(_workbook(sheets))
+
+    assert [row for row in rows if "space" in row[3]] == [
+        [
+            "Demographics ",
+            "n/a",
+            "n/a",
+            "Extra spaces in label",
+            'Form Label: "Demographics "',
+        ]
+    ]
+
+
+def _codelist(name, choices, *, external_id=None) -> list:
+    """A codelist's rows, as exports have them.
+
+    A first row with its name and External ID, then each (code, label)
+    choice under the same name.
+    """
+    first = {"Name": name, "External ID": name if external_id is None else external_id}
+    return [first] + [
+        {"Name": name, "Choice Code": code, "Choice Label": label, "Hidden": False}
+        for code, label in choices
+    ]
+
+
+def _choices_sds(items, codelists, units=None) -> bytes:
+    """A made-up SDS of one item group of Text items, and their codelists.
+
+    Each item is (name, codelist, unit codelist). *codelists* and, if
+    given, *units* are the rows of the Codelists and Unit Codelists sheets.
+    """
+    group = {
+        "Form Label": "Lab",
+        "Item Group Label": "Lab",
+        "Item Group Name": "IG_NS_NA_LB1",
+    }
+    rows = [
+        {
+            **group,
+            "External ID": "IG_NS_NA_LB1",
+            "Visual Group": "Yes",
+            "Header Visible": "Yes",
+        }
+    ]
+    for name, codelist, unit in items:
+        rows.append(
+            {
+                **group,
+                "Item Name": name,
+                "External ID": name,
+                "Label": name,
+                "Required": "Yes",
+                "Data Type": "Text",
+                "No Future Date": "No",
+                "Codelist": codelist,
+                "Unit Codelist": unit,
+            }
+        )
+    columns = ["Name", "External ID", "Choice Code", "Choice Label", "Hidden"]
+    sheets = {
+        "Form Definitions": pd.DataFrame(rows, columns=FORM_COLUMNS),
+        "Codelists": pd.DataFrame(codelists, columns=columns),
+    }
+    if units is not None:
+        sheets["Unit Codelists"] = pd.DataFrame(units, columns=columns)
+    return _workbook(sheets)
+
+
+def _space_rows(sds_file: bytes) -> list:
+    """The space findings of a form review."""
+    return [row for row in _form_review(sds_file) if "space" in row[3]]
+
+
+def test_a_codelist_s_choices_are_checked_on_the_first_item_using_it():
+    grades = _codelist(
+        "cl_NS_GRADE1", [(1, "Grade 1"), (4, "Grade  4"), (5, "Grade\t5")]
+    )
+    items = [("LBGRADE", "cl_NS_GRADE1", NONE), ("AEGRADE", "cl_NS_GRADE1", NONE)]
+
+    assert _space_rows(_choices_sds(items, grades)) == [
+        [
+            "Lab",
+            "Lab",
+            "LBGRADE",
+            "Extra spaces in label",
+            'Codelist: cl_NS_GRADE1 | Choice Code: 4 | Choice Label: "Grade  4"',
+        ],
+        [
+            "Lab",
+            "Lab",
+            "LBGRADE",
+            "Tab or other white space in label",
+            'Codelist: cl_NS_GRADE1 | Choice Code: 5 | Choice Label: "Grade[tab]5"',
+        ],
+    ]
+
+
+def test_a_unit_codelist_s_choices_are_checked_too():
+    units = _codelist("UNIT_GLUC", [(1, "mg/dL "), (2, "mmol/L")])
+
+    assert _space_rows(_choices_sds([("GLUC", NONE, "UNIT_GLUC")], [], units)) == [
+        [
+            "Lab",
+            "Lab",
+            "GLUC",
+            "Extra spaces in label",
+            'Unit Codelist: UNIT_GLUC | Choice Code: 1 | Choice Label: "mg/dL "',
+        ]
+    ]
+
+
+def test_without_a_unit_codelists_sheet_units_are_skipped():
+    assert _space_rows(_choices_sds([("GLUC", NONE, "UNIT_GLUC")], [])) == []
+
+
+def test_an_unused_codelist_is_skipped():
+    grades = _codelist("cl_NS_GRADE1", [(4, "Grade  4")])
+
+    assert _space_rows(_choices_sds([("LBTEST", NONE, NONE)], grades)) == []
+
+
+def test_a_codelist_s_name_and_external_id_are_checked_on_its_first_item():
+    """The item names it without the space; names match with spaces trimmed."""
+    grades = _codelist("cl_NS_GRADE1 ", [(1, "Grade 1")], external_id="cl_NS\xa0GRADE1")
+
+    assert _space_rows(_choices_sds([("LBGRADE", "cl_NS_GRADE1", NONE)], grades)) == [
+        ["Lab", "Lab", "LBGRADE", "Extra spaces in name", 'Codelist: "cl_NS_GRADE1 "'],
+        [
+            "Lab",
+            "Lab",
+            "LBGRADE",
+            "Tab or other white space in name",
+            'Codelist External ID: "cl_NS[no-break space]GRADE1"',
+        ],
+    ]
+
+
+def test_a_choice_on_a_codelist_s_first_row_is_checked_too():
+    """One row with the name and a choice; a choice without a code says so."""
+    grades = [
+        {
+            "Name": "cl_NS_YN1",
+            "External ID": "cl_NS_YN1",
+            "Choice Code": 1,
+            "Choice Label": "Yes ",
+        },
+        {"Name": "cl_NS_YN1", "Choice Label": "No ", "Hidden": False},
+    ]
+
+    assert [
+        row[4]
+        for row in _space_rows(_choices_sds([("IEYN", "cl_NS_YN1", NONE)], grades))
+    ] == [
+        'Codelist: cl_NS_YN1 | Choice Code: 1 | Choice Label: "Yes "',
+        'Codelist: cl_NS_YN1 | Choice Code: blank | Choice Label: "No "',
+    ]
+
+
+def test_an_item_s_codelist_findings_follow_its_own():
+    grades = _codelist("cl_NS_GRADE1", [(4, "Grade  4")])
+    units = _codelist("UNIT_MG", [(1, "mg ")])
+    sds_file = _choices_sds([("LBGRADE ", "cl_NS_GRADE1", "UNIT_MG")], grades, units)
+
+    assert [(row[3], row[4]) for row in _space_rows(sds_file)] == [
+        ("Extra spaces in label", 'Item Name: LBGRADE | Label: "LBGRADE "'),
+        ("Extra spaces in name", 'Item Name: "LBGRADE " | External ID: "LBGRADE "'),
+        (
+            "Extra spaces in label",
+            'Codelist: cl_NS_GRADE1 | Choice Code: 4 | Choice Label: "Grade  4"',
+        ),
+        (
+            "Extra spaces in label",
+            'Unit Codelist: UNIT_MG | Choice Code: 1 | Choice Label: "mg "',
+        ),
+    ]
 
 
 def test_an_sds_without_the_setup_sheets_is_still_reviewed():
@@ -1004,6 +1380,27 @@ def test_the_schedule_review_checks_naming_when_asked():
         MONTH_6_NOT_DYNAMIC
     ]
     assert kinds == ["Wrong Event Dynamic Rule name", "Event is not dynamic"]
+
+
+def test_the_schedule_review_names_a_form_with_stray_spaces():
+    """Read from the SDS: the form row's Form Name says which form it is."""
+    tree = _schedule_tree()
+    tree["Form Name"] = ["", "", "", "", "", "PE", ""]
+    tree.loc[5, "Form"] = "Physical Exam "
+
+    output = sds.run(
+        _upload(_schedule_sds(tree), "STUDY01-SDS.xlsx"), schedule_only=True
+    )
+
+    assert _rows(load_workbook(io.BytesIO(output.data))["Schedule Review"]) == [
+        [
+            "Follow-up",
+            "Month 3",
+            "Extra spaces in label",
+            'Form Name: PE | Form: "Physical Exam "',
+        ],
+        MONTH_6_NOT_DYNAMIC,
+    ]
 
 
 def test_text_pandas_would_read_as_missing_stays_text():

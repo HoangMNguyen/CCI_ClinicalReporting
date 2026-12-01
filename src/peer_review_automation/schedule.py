@@ -1,9 +1,10 @@
 """Peer Review Automation's schedule review: the shell of an SDS's schedule.
 
 The shell is the event groups and their events on the SDS workbook's
-"Schedule - Tree" sheet; the forms in each event aren't checked, only their
-order. :func:`review_schedule` lists where the shell breaks CCI's build
-conventions, in schedule order. Nothing here reads a file or touches Qt
+"Schedule - Tree" sheet; of the forms in each event, only their order and
+the spaces in their labels and names are checked. :func:`review_schedule`
+lists where the shell breaks CCI's build conventions, in schedule order.
+Nothing here reads a file or touches Qt
 (:func:`peer_review_automation.sds.read_schedule` reads the sheet).
 """
 
@@ -11,6 +12,8 @@ import math
 import re
 
 import pandas as pd
+
+from peer_review_automation import spaces
 
 #: The SDS workbook's sheet with the schedule: one row per event group,
 #: event and form, in schedule order (each event under its group's row).
@@ -50,6 +53,9 @@ TREE_COLUMNS = [
     NO_FUTURE_DATE,
     DYNAMIC_RULE,
 ]
+#: A column read when the sheet has it (every export so far does): a form
+#: row's name, which tells forms apart (else their labels do).
+FORM_NAME = "Form Name"
 
 #: Every event's Overdue Days (a :data:`LOG` event needn't have any).
 EXPECTED_OVERDUE_DAYS = 10
@@ -83,7 +89,9 @@ def review_schedule(tree: pd.DataFrame, *, check_naming: bool = False) -> pd.Dat
     - In a group of several events, every event is dynamic.
     - A group's External ID matches its name; the event of a group of one
       has the group's label, and (for a group named eg_…) its name with ev_.
-    - No label has a leading, trailing or double space.
+    - No label or name of a group, event or form has a stray space or other
+      white space (:mod:`peer_review_automation.spaces`); each form is
+      checked once, at the first event that has it.
     - An event's forms are in order: a Prompt form first, then A to Z,
       with "X Confirmation" just before "X".
     """
@@ -97,6 +105,7 @@ def review_schedule(tree: pd.DataFrame, *, check_naming: bool = False) -> pd.Dat
         None,
     )
     findings = []
+    seen = set()  # The forms already checked for spaces.
     for i, (group, events) in enumerate(groups):
         findings += _group_findings(group, first=i == first, check_naming=check_naming)
         for event, forms in events:
@@ -104,9 +113,15 @@ def review_schedule(tree: pd.DataFrame, *, check_naming: bool = False) -> pd.Dat
                 event,
                 group,
                 event_count=len(events),
-                forms=forms,
+                forms=[form[FORM] for form in forms],
                 check_naming=check_naming,
             )
+            for form in forms:
+                name = _fixed(form.get(FORM_NAME, ""))
+                key = (FORM_NAME, name) if name else (FORM, _fixed(form[FORM]))
+                if key not in seen:
+                    seen.add(key)
+                    findings += _form_findings(form, group, event)
     return pd.DataFrame(findings, columns=REVIEW_COLUMNS)
 
 
@@ -117,13 +132,13 @@ def _groups(tree: pd.DataFrame) -> list:
     label or name is an event, of the group row above it; one with only a
     group label or name is a group. The casebook row, blank rows, and events
     or forms with nothing above them are left out. Each group comes as
-    (group row, [(event row, [form labels]), ...]).
+    (group row, [(event row, [form rows]), ...]).
     """
     groups = []
     for row in tree.to_dict("records"):
         if _fixed(row[FORM]):
             if groups and groups[-1][1]:
-                groups[-1][1][-1][1].append(row[FORM])
+                groups[-1][1][-1][1].append(row)
         elif _fixed(row[EVENT]) or _fixed(row[EVENT_NAME]):
             if groups:
                 groups[-1][1].append((row, []))
@@ -163,8 +178,11 @@ def _group_findings(group: dict, *, first: bool, check_naming: bool) -> list:
             "Event Group Name and External ID not matching",
             f"Event Group Name: {name} | External ID: {group[EXTERNAL_ID] or 'blank'}",
         )
-    if _has_extra_spaces(label):
-        add("Extra spaces in label", f'Event Group: "{label}"')
+    for kind, details in spaces.findings(
+        labels=[(GROUP, label)],
+        names=[(GROUP_NAME, name), (EXTERNAL_ID, group[EXTERNAL_ID])],
+    ):
+        add(kind, details)
     if check_naming:
         if not name.startswith(GROUP_PREFIX):
             add(
@@ -239,13 +257,11 @@ def _event_findings(
                     "Event Name not matching its Event Group",
                     f"Event Name: {name} (expected {expected})",
                 )
-    spaced = [
-        f'{column}: "{text}"'
-        for column, text in ((EVENT, label), (SHORT_LABEL, event[SHORT_LABEL]))
-        if _has_extra_spaces(text)
-    ]
-    if spaced:
-        add("Extra spaces in label", " | ".join(spaced))
+    for kind, details in spaces.findings(
+        labels=[(EVENT, label), (SHORT_LABEL, event[SHORT_LABEL])],
+        names=[(EVENT_NAME, name), (EXTERNAL_ID, event[EXTERNAL_ID])],
+    ):
+        add(kind, details)
     expected = _form_order(forms)
     if expected != forms:
         add(
@@ -267,6 +283,24 @@ def _event_findings(
                 f"with {EVENT_RULE_PREFIX}",
             )
     return found
+
+
+def _form_findings(form: dict, group: dict, event: dict) -> list:
+    """The space findings on *form*, listed at *event* of *group*.
+
+    That's the event where the form first appears. Its label and Short Label
+    are checked, and its name if the sheet has the Form Name column.
+    """
+    name = form.get(FORM_NAME)
+    shown = spaces.shown(name.strip()) if name else ""
+    return [
+        [group[GROUP], event[EVENT], kind, details]
+        for kind, details in spaces.findings(
+            labels=[(FORM, form[FORM]), (SHORT_LABEL, form[SHORT_LABEL])],
+            names=[] if name is None else [(FORM_NAME, name)],
+            prefix=f"{FORM_NAME}: {shown} | " if shown else "",
+        )
+    ]
 
 
 def _form_order(forms: list) -> list:
@@ -322,11 +356,6 @@ def _overdue_days_ok(cell: str) -> bool:
         return float(cell) == EXPECTED_OVERDUE_DAYS
     except ValueError:
         return False
-
-
-def _has_extra_spaces(label: str) -> bool:
-    """Whether *label* has a leading, trailing or double space."""
-    return label != label.strip() or "  " in label
 
 
 def _even(label: str) -> str:
