@@ -1224,14 +1224,14 @@ def test_the_retreatment_response_listing_starts_at_column_p():
 def test_the_response_stats_count_best_and_month_3_responses():
     sheet = _report(_response_forms())["DSMB-Response Stats"]
 
-    assert [sheet.cell(row, 1).value for row in (6, 7, 8, 9, 15)] == [
+    assert [sheet.cell(row, 1).value for row in (1, 2, 3, 4, 10)] == [
         "Treatment Arm A Subject Response (N=2)",
         "PET-Based Response",
         "Best Overall Response (BOR)",
         CMR,
         "Overall Response Rate (ORR) at Month 3",
     ]
-    assert [sheet.cell(row, 3).value for row in range(9, 15)] == [
+    assert [sheet.cell(row, 3).value for row in range(4, 10)] == [
         CR,
         PR,
         SD,
@@ -1240,7 +1240,7 @@ def test_the_response_stats_count_best_and_month_3_responses():
         "Not Reported",
     ]
     # BOR, PET then CT
-    assert [sheet.cell(row, 2).value for row in range(9, 15)] == [
+    assert [sheet.cell(row, 2).value for row in range(4, 10)] == [
         "1 (50.0%)",
         "0 (0.0%)",
         "1 (50.0%)",
@@ -1248,7 +1248,7 @@ def test_the_response_stats_count_best_and_month_3_responses():
         "0 (0.0%)",
         "0 (0.0%)",
     ]
-    assert [sheet.cell(row, 4).value for row in range(9, 15)] == [
+    assert [sheet.cell(row, 4).value for row in range(4, 10)] == [
         "0 (0.0%)",
         "1 (50.0%)",
         "1 (50.0%)",
@@ -1257,16 +1257,16 @@ def test_the_response_stats_count_best_and_month_3_responses():
         "0 (0.0%)",
     ]
     # ORR at Month 3
-    assert [sheet.cell(row, 2).value for row in range(16, 19)] == [
+    assert [sheet.cell(row, 2).value for row in range(11, 14)] == [
         "0 (0.0%)",
         "1 (50.0%)",
         "1 (50.0%)",
     ]
-    assert sheet["D18"].value == "2 (100.0%)"
+    assert sheet["D13"].value == "2 (100.0%)"
     # Retreatment
-    assert sheet["A29"].value == "Treatment Arm A Retreatment Subject Response (N=1)"
-    assert sheet["A38"].value == "Overall Response Rate (ORR) at Month 3-R"
-    assert [sheet[cell].value for cell in ("B32", "D32", "B44", "D44")] == [
+    assert sheet["A19"].value == "Treatment Arm A Retreatment Subject Response (N=1)"
+    assert sheet["A28"].value == "Overall Response Rate (ORR) at Month 3-R"
+    assert [sheet[cell].value for cell in ("B22", "D22", "B34", "D34")] == [
         "1 (100.0%)"
     ] * 4
 
@@ -1275,7 +1275,7 @@ def test_without_assessments_the_response_sheets_show_n_0():
     report = _report()
 
     stats = report["DSMB-Response Stats"]
-    assert [stats[cell].value for cell in ("A6", "B9", "D21", "A29", "B44")] == [
+    assert [stats[cell].value for cell in ("A1", "B4", "D16", "A19", "B34")] == [
         "Treatment Arm A Subject Response (N=0)",
         "0 (0.0%)",
         "0 (0.0%)",
@@ -1368,7 +1368,7 @@ def test_only_assessments_after_the_phases_infusion_are_listed():
     listing = [row[:9] for row in _rows(report["Response Listing"], 4)]
     assert [row[0] for row in listing] == [TREATED, LOW_DOSE]
     assert listing[0][5:9] == [CMR, "Month 2", PR, "Day 28"]
-    assert report["DSMB-Response Stats"]["A29"].value.endswith("(N=0)")
+    assert report["DSMB-Response Stats"]["A19"].value.endswith("(N=0)")
 
 
 def test_a_repeated_month_3_without_a_response_keeps_the_orr():
@@ -1578,6 +1578,40 @@ def test_the_fp_tmp_sheet_places_each_scan_by_its_visit():
         [TREATED, "-35.5%", "-30%", "-20.25%", "No", "-50%", "-45%", "-40%", "No"]
         + ["-80%", "-75%", "-70%", "Yes"],
         [LOW_DOSE, "1%", "2%", "3%", "Yes"] + [None] * 8,
+    ]
+
+
+def test_the_fp_tmp_headers_wrap_in_narrow_columns():
+    sheet = _report(_fptmp_forms())["FP-TMP"]
+
+    assert [sheet[cell].alignment.wrap_text for cell in ("B2", "B3", "Q2", "X3")] == [
+        True
+    ] * 4
+    widths = [int(sheet.column_dimensions[column].width) for column in "ABCEPQX"]
+    assert widths == [14, 15, 16, 13, 14, 15, 13]
+    assert [sheet.row_dimensions[row].height for row in (2, 3)] == [30, 45]
+
+
+def test_the_response_stats_start_at_the_top_in_the_mock_ups_widths():
+    sheet = _report()["DSMB-Response Stats"]
+
+    assert {str(cells) for cells in sheet.merged_cells.ranges} == {
+        "A1:D1",
+        "A2:B2",
+        "C2:D2",
+        "A3:D3",
+        "A10:D10",
+        "A19:D19",
+        "A20:B20",
+        "C20:D20",
+        "A21:D21",
+        "A28:D28",
+    }
+    assert [int(sheet.column_dimensions[column].width) for column in "ABCD"] == [
+        34,
+        21,
+        34,
+        21,
     ]
 
 

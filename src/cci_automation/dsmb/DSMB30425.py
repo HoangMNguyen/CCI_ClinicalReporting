@@ -310,6 +310,14 @@ RETREATMENT_FPTMP_SCANS = {
     "PET2R": "[18F]FP-TMP PET/CT PET2R (Day 21-R (\N{PLUS-MINUS SIGN}3d))",
 }
 
+#: The Response Stats' column widths: a response and its count, PET then CT.
+RESPONSE_STATS_WIDTHS = (34, 21, 34, 21)
+#: The FP-TMP sheet's widths (Subject ID, then a scan's measures) and header
+#: row heights, narrow enough for the headers to wrap.
+FPTMP_SUBJECT_WIDTH = 14
+FPTMP_MEASURE_WIDTHS = (15, 16, 16, 13)
+FPTMP_SCAN_ROW_HEIGHT = 30
+FPTMP_MEASURE_ROW_HEIGHT = 45
 #: The header shading of the mock-up's response and FP-TMP sheets.
 HEADER_SHADES = {"light": "#F2F2F2", "medium": "#D9D9D9", "dark": "#BFBFBF"}
 
@@ -1321,17 +1329,18 @@ class DSMB30425:
                 for shade, color in HEADER_SHADES.items()
             }
 
-            # DSMB-Response Stats: primary, then retreatment, where the mock-up has them
+            # DSMB-Response Stats: primary from the first row, then retreatment
+            # two rows below it, in the mock-up's column widths
             worksheet5 = writer.book.add_worksheet("DSMB-Response Stats")
             for top, title, orr_heading, listing_df in (
                 (
-                    5,
+                    0,
                     "Treatment Arm A Subject Response",
                     "Overall Response Rate (ORR) at Month 3",
                     self.primary_response_df,
                 ),
                 (
-                    28,
+                    18,
                     "Treatment Arm A Retreatment Subject Response",
                     "Overall Response Rate (ORR) at Month 3-R",
                     self.retreatment_response_df,
@@ -1368,7 +1377,8 @@ class DSMB30425:
                             col + 1,
                             normal_data_format,
                         )
-            worksheet5.autofit()
+            for col, width in enumerate(RESPONSE_STATS_WIDTHS):
+                worksheet5.set_column(col, col, width)
 
             # FP-TMP: primary follow-up, and from column P retreatment
             worksheet6 = writer.book.add_worksheet("FP-TMP")
@@ -1406,7 +1416,14 @@ class DSMB30425:
                     for j, measure in enumerate(FPTMP_MEASURES):
                         worksheet6.write(2, col + j, measure, shaded["light"])
                 _write_frame(worksheet6, table, 3, first_col, normal_data_format)
-            worksheet6.autofit()
+                # Narrow columns, so the long headers wrap as in the mock-up
+                worksheet6.set_column(first_col, first_col, FPTMP_SUBJECT_WIDTH)
+                for k in range(len(scans)):
+                    for j, width in enumerate(FPTMP_MEASURE_WIDTHS):
+                        col = first_col + 1 + k * len(FPTMP_MEASURES) + j
+                        worksheet6.set_column(col, col, width)
+            worksheet6.set_row(1, FPTMP_SCAN_ROW_HEIGHT)
+            worksheet6.set_row(2, FPTMP_MEASURE_ROW_HEIGHT)
 
             # Response Listing: primary follow-up, and from column P retreatment
             worksheet7 = writer.book.add_worksheet("Response Listing")
