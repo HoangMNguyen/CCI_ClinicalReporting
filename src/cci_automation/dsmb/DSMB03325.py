@@ -51,10 +51,12 @@ class DSMB03325:
             self.infusion_df, self.infusionR_df = self.infusion_listing()
             # process the Treatment Statistics
             self.infusion_stats(self.infusion_df, self.infusionR_df)
+            # process CART Detection in tissue
+            self.tissue_df = self.tissue_listing()
             # process EGFR MGMT Listing
             self.EGFR_listing_df_output, _ = self.EGFR_listing()
-            # process the Status of Eligible Subjects and Cohort A Safety Statistics
-            _, self.status_df, self.safetyCH1_total_df = self.status_listing()
+            # process the Status of Eligible Subjects
+            self.status_df = self.status_listing()
             # process Status of Treated Subjects
             self.TXSUB_status_df = self.TXSUB_status_listing()
             # generate Excel export
@@ -120,6 +122,17 @@ class DSMB03325:
 
         # fill NaN with empty string
         enrollment_df = enrollment_df.fillna("")
+
+        # Cohort B's CAR T cells are recorded per cycle on EXINF2, not on EXINF
+        EXINF2_df = data.get("EXINF2", pd.DataFrame())
+        EXINF2_administered = "Were CART-EGFR-IL13Ra2 cells administered? (IG_NS_NA_EXINF21.CL_NS_NH_INFADMIN2_cl_YS_YN1)"
+        if EXINF2_administered in EXINF2_df.columns:
+            cohort_B_treated = EXINF2_df.loc[
+                EXINF2_df[EXINF2_administered] == "Yes", "Subject"
+            ]
+            enrollment_df.loc[
+                enrollment_df["Subject"].isin(cohort_B_treated), "Treated"
+            ] = "Yes"
 
         # Convert the entire column to string to avoid data type issues
         enrollment_df["Reason for Screen Fail"] = enrollment_df[
@@ -325,6 +338,7 @@ class DSMB03325:
         filter_options = [
             enrollment_df["Main Consent Date"].notna(),
             enrollment_df["Cohort Assignment"] == "Cohort A",
+            enrollment_df["Cohort Assignment"] == "Cohort B",
         ]
         self.status_list = []
         self.LegalSex_list = []
@@ -401,10 +415,19 @@ class DSMB03325:
         EGFR_df = EGFR_df.rename(columns=EGFR_new_col_name)
 
         # Combine results by subject, giving NeoGenomics priority unless its value is "Not Done"
+        # (the columns are listed so a cut-off before any EGFR result still has them to merge on)
         combined_EGFR_df = (
             EGFR_df.groupby("Subject", dropna=False)
             .apply(combine_labs, include_groups=False)
             .reset_index(drop=True)
+            .reindex(
+                columns=[
+                    "Subject",
+                    "Amplification of EGFR",
+                    "EGFRvIII Mutation",
+                    "EGFR Mutation",
+                ]
+            )
         )
 
         # Merge on "Subject"
@@ -458,9 +481,9 @@ class DSMB03325:
                 "Volume CSF Removed for Cell Product Administration (mL) (IG_NS_NA_EXINF1.NM_NS_NH_CSFVOL)": "Volume CSF Removed",
                 "Total Volume Administered (mL) (IG_NS_NA_EXINF1.NM_NS_NH_TOTVOL)": "Volume Administered",
                 "CAR T Cell Dose Administered (IG_NS_NA_EXINF1.NM_NS_YH_TDOS)": "CART-EGFR-IL13Ra2 Cell Dose",
-                "x 10 to the power of (IG_NS_NA_EXINF1.CL_NS_NH_TDOSXP_cl_YS_EX10POW1)": "x 10 to the power of (IG_NS_NA_EXINF1.CL_NS_NH_TDOSXP_cl_YS_EX10POW1)",
+                "x 10 to the power of (IG_NS_NA_EXINF1.CL_NS_NH_TDOSXP_cl_YS_EX10POW1)": "CART-EGFR-IL13Ra2 Cell Dose Exponent",
                 "Total Cell Dose Administered (IG_NS_NA_EXINF1.NM_NS_YH_TOTDOS)": "Total Cell Dose",
-                "x 10 to the power of (IG_NS_NA_EXINF1.CL_NS_NH_TOTDOSXP_cl_YS_EX10POW1)": "x 10 to the power of (IG_NS_NA_EXINF1.CL_NS_NH_TOTDOSXP_cl_YS_EX10POW1)",
+                "x 10 to the power of (IG_NS_NA_EXINF1.CL_NS_NH_TOTDOSXP_cl_YS_EX10POW1)": "Total Cell Dose Exponent",
                 "EGFR Transduction Efficiency (%) (IG_NS_NA_EXINF1.NM_NS_NH_EGFRINFTEFFP)": "%scFV (EGFR)",
                 "IL13Ra2 Transduction Efficiency (%) (IG_NS_NA_EXINF1.NM_NS_NH_IL13INFTEFFP)": "%scFV (IL13Ra2)",
             },
@@ -490,68 +513,71 @@ class DSMB03325:
 
         # TREATMENT LISTING Day 0
 
-        infusion_df = raw_infusion_df[(raw_infusion_df["Event Label"] == "Day 0")]
+        infusion_df = raw_infusion_df[
+            (raw_infusion_df["Event Label"] == "Day 0")
+        ].copy()
+        infusion_df["Cycle"] = "N/A"
 
-        # adding Target Dose using TCD_dict
-        infusion_df["Target Dose"] = infusion_df["Dose Level Assignment"].map(TCD_dict)
+        # TREATMENT LISTING Cohort B: one CAR T administration per cycle on EXINF2
+        EXINF2_new_col_name = {
+            "Cycle Number (IG_NS_NA_EXINF21.CL_YS_NH_CNUM_cl_NS_CNUM)": "Cycle",
+            "Were CART-EGFR-IL13Ra2 cells administered? (IG_NS_NA_EXINF21.CL_NS_NH_INFADMIN2_cl_YS_YN1)": "Administered",
+            "Cell Product Administration Date (IG_NS_NA_EXINF21.DT_NS_NH_INFDAT)": "Study Treatment Date",
+            "Volume CSF Removed for Cell Product Administration (mL) (IG_NS_NA_EXINF21.NM_NS_NH_CSFVOL)": "Volume CSF Removed",
+            "Total Volume Administered (mL) (IG_NS_NA_EXINF21.NM_NS_NH_TOTVOL)": "Volume Administered",
+            "CAR T Cell Dose Administered (IG_NS_NA_EXINF21.NM_NS_YH_TDOS)": "CART-EGFR-IL13Ra2 Cell Dose",
+            "x 10 to the power of (IG_NS_NA_EXINF21.CL_NS_NH_TDOSXP_cl_YS_EX10POW1)": "CART-EGFR-IL13Ra2 Cell Dose Exponent",
+            "Total Cell Dose Administered (IG_NS_NA_EXINF21.NM_NS_YH_TOTDOS)": "Total Cell Dose",
+            "x 10 to the power of (IG_NS_NA_EXINF21.CL_NS_NH_TOTDOSXP_cl_YS_EX10POW1)": "Total Cell Dose Exponent",
+            "EGFR Transduction Efficiency (%) (IG_NS_NA_EXINF21.NM_NS_NH_EGFRINFTEFFP)": "%scFV (EGFR)",
+            "IL13Ra2 Transduction Efficiency (%) (IG_NS_NA_EXINF21.NM_NS_NH_IL13INFTEFFP)": "%scFV (IL13Ra2)",
+        }
+        EXINF2_cols = ["Subject", "Event Date", "Event Group Label"] + list(
+            EXINF2_new_col_name
+        )
+        EXINF2_df = data.get("EXINF2", pd.DataFrame(columns=EXINF2_cols))[EXINF2_cols]
+        EXINF2_df = EXINF2_df.rename(columns=EXINF2_new_col_name)
+        EXINF2_df = EXINF2_df[EXINF2_df["Administered"] == "Yes"].copy()
+        # Cycle number from the form, or from the visit's label (e.g. "Cycle 1 Day 8")
+        EXINF2_df["Cycle"] = "Cycle " + (
+            EXINF2_df["Cycle"]
+            .astype(str)
+            .str.extract(r"Cycle\s*(\d+)", expand=False)
+            .fillna(
+                EXINF2_df["Event Group Label"]
+                .astype(str)
+                .str.extract(r"Cycle\s*(\d+)", expand=False)
+            )
+        )
+        # Use the visit's date when the administration date is missing
+        EXINF2_df["Study Treatment Date"] = pd.to_datetime(
+            EXINF2_df["Study Treatment Date"], errors="coerce"
+        ).fillna(pd.to_datetime(EXINF2_df["Event Date"], errors="coerce"))
+        # Keep one row per cycle (rows without a cycle number are all kept)
+        EXINF2_df = EXINF2_df.sort_values(["Subject", "Study Treatment Date"])
+        EXINF2_df = EXINF2_df[
+            EXINF2_df["Cycle"].isna()
+            | ~EXINF2_df.duplicated(subset=["Subject", "Cycle"])
+        ]
+        EXINF2_df = pd.merge(EXINF2_df, raw_infusion_df2, on="Subject", how="left")
+        EXINF2_df = pd.merge(EXINF2_df, raw_infusion_df3, on="Subject", how="left")
+        # In date order within each subject: Cohort B's statistics take the first row
+        if not EXINF2_df.empty:
+            infusion_df = pd.concat(
+                [infusion_df, EXINF2_df], ignore_index=True
+            ).sort_values(["Subject", "Study Treatment Date"])
 
-        # combine CART-EGFR-IL13Rα2 Cell Dose and x 10 to the power of (ig_EXINF1.INFDOSXP) columns, compare the new value with 'Target Cell Dose', and convert the CART-EGFR-IL13Rα2 Cell Dose column to string
-        infusion_df["CART-EGFR-IL13Ra2 Cell Dose"] = infusion_df[
-            "CART-EGFR-IL13Ra2 Cell Dose"
-        ].multiply(
-            10
-            ** infusion_df[
-                "x 10 to the power of (IG_NS_NA_EXINF1.CL_NS_NH_TDOSXP_cl_YS_EX10POW1)"
-            ]
-        )
-        infusion_df = infusion_df.drop(
-            columns=[
-                "x 10 to the power of (IG_NS_NA_EXINF1.CL_NS_NH_TDOSXP_cl_YS_EX10POW1)"
-            ]
-        )
-        infusion_df["Total Cell Dose"] = infusion_df["Total Cell Dose"].multiply(
-            10
-            ** infusion_df[
-                "x 10 to the power of (IG_NS_NA_EXINF1.CL_NS_NH_TOTDOSXP_cl_YS_EX10POW1)"
-            ]
-        )
-        infusion_df = infusion_df.drop(
-            columns=[
-                "x 10 to the power of (IG_NS_NA_EXINF1.CL_NS_NH_TOTDOSXP_cl_YS_EX10POW1)"
-            ]
-        )
+        infusion_df = self.infusion_doses(infusion_df, TCD_dict)
 
-        # Adding Met Target Dose column based on the condition of Total Cell Dose and CART-EGFR-IL13Rα2 Cell Dose if 'Target Cell Dose' is integer
-        infusion_df["Met Target Dose (Y/N)"] = infusion_df.apply(
-            lambda row: (
-                "Y"
-                if isinstance(row["Target Dose"], int)
-                and row["CART-EGFR-IL13Ra2 Cell Dose"] >= row["Target Dose"]
-                else ""
-            ),
-            axis=1,
-        )
-        infusion_df["Met Target Dose (Y/N)"] = infusion_df.apply(
-            lambda row: (
-                "N"
-                if isinstance(row["Target Dose"], int)
-                and row["CART-EGFR-IL13Ra2 Cell Dose"] < row["Target Dose"]
-                else row["Met Target Dose (Y/N)"]
-            ),
-            axis=1,
-        )
+        # First CAR T date of each subject (Day 0, or Cohort B's first cycle)
+        self.first_treatment_dates = infusion_df.groupby("Subject")[
+            "Study Treatment Date"
+        ].min()
 
-        # adding Met Target %scFv and filter out the rows that have NaN in Met Target %scFv
-        infusion_df["Met Target % scFV Flow (Y/N) (≥2%)"] = infusion_df[
-            infusion_df["%scFV (EGFR)"].notna()
-        ]["%scFV (EGFR)"].apply(lambda x: "Y" if x >= 2 else "N")
         # fill NaN with empty string
         infusion_df = infusion_df.fillna(
             "",
         ).infer_objects()
-
-        # Only keep the rows that have Event Label
-        infusion_df = infusion_df[infusion_df["Event Label"] != ""]
 
         # *Re-order the columns and remove the columns that are not needed
         infusion_df = infusion_df[
@@ -559,6 +585,7 @@ class DSMB03325:
                 "Subject",
                 "Cohort Assignment",
                 "Dose Level Assignment",
+                "Cycle",
                 "Study Treatment Date",
                 "Volume CSF Removed",
                 "Volume Administered",
@@ -587,37 +614,7 @@ class DSMB03325:
             (raw_infusionR_df["Event Label"] == "Day 0-R")
         ].copy()
 
-        # combine CART-EGFR-IL13Rα2 Cell Dose and x 10 to the power of (ig_EXINF1.INFDOSXP) columns, compare the new value with 'Target Cell Dose', and convert the CART-EGFR-IL13Rα2 Cell Dose column to string
-        infusionR_df["CART-EGFR-IL13Ra2 Cell Dose"] = infusionR_df[
-            "CART-EGFR-IL13Ra2 Cell Dose"
-        ].multiply(
-            10
-            ** infusionR_df[
-                "x 10 to the power of (IG_NS_NA_EXINF1.CL_NS_NH_TDOSXP_cl_YS_EX10POW1)"
-            ]
-        )
-        infusionR_df = infusionR_df.drop(
-            columns=[
-                "x 10 to the power of (IG_NS_NA_EXINF1.CL_NS_NH_TDOSXP_cl_YS_EX10POW1)"
-            ]
-        )
-
-        infusionR_df["Total Cell Dose"] = infusionR_df["Total Cell Dose"].multiply(
-            10
-            ** infusionR_df[
-                "x 10 to the power of (IG_NS_NA_EXINF1.CL_NS_NH_TOTDOSXP_cl_YS_EX10POW1)"
-            ]
-        )
-        infusionR_df = infusionR_df.drop(
-            columns=[
-                "x 10 to the power of (IG_NS_NA_EXINF1.CL_NS_NH_TOTDOSXP_cl_YS_EX10POW1)"
-            ]
-        )
-
-        # adding Met Target %scFv and fillter out the rows that have NaN in Met Target %scFv
-        infusionR_df["Met Target % scFV Flow (Y/N) (≥2%)"] = infusionR_df[
-            infusionR_df["%scFV (EGFR)"].notna()
-        ]["%scFV (EGFR)"].apply(lambda x: "Y" if x >= 2 else "N")
+        infusionR_df = self.infusion_doses(infusionR_df, TCD_dict)
         # fill NaN with empty string
         infusionR_df = infusionR_df.fillna(
             "",
@@ -660,55 +657,101 @@ class DSMB03325:
 
         return infusion_df, infusionR_df
 
-    def infusion_stats(self, infusion_df, infusionR_df):
-        # TREATMENT STATISTICS
-        infusion_count = []
-        # * Cohort A
-        # Create a new dataframe for Cohort A with infusion_df
-        infusion1_df = self.infusion_df[
-            self.infusion_df["Cohort Assignment"] == "Cohort A"
-        ]
-        # Create a new dataframe for Total Cell Dose table with infusion_df
-        infusion_statA1 = get_stats_df("Total Cell Dose", infusion1_df)
-        # Create a new dataframe for CAR T Cell Dose table with infusion_df
-        infusion_statA2 = get_stats_df("CART-EGFR-IL13Ra2 Cell Dose", infusion1_df)
-        # Count the number of subjects that met the target dose
-        met_targetDose_count = infusion1_df[
-            infusion1_df["Met Target Dose (Y/N)"] == "Y"
-        ].count()["Subject"]
-        # Count the number of subjects
-        total_subject_count = infusion1_df["Subject"].nunique()
-        # Add column "Met Target Dose (Y/N)" to infusion_statA2 data frame, since data frames are concated, the order of the data frame should match the output order
-        infusion_statA2["Met Target Dose (Y/N)"] = (
-            str(met_targetDose_count)
-            + " ("
-            + str(round(met_targetDose_count / total_subject_count * 100, 2))
-            + "%)"
+    def infusion_doses(self, infusion_df, TCD_dict):
+        """Add the cell doses and the target checks to CAR T administration rows."""
+        # adding Target Dose using TCD_dict
+        infusion_df["Target Dose"] = infusion_df["Dose Level Assignment"].map(TCD_dict)
+
+        # combine CART-EGFR-IL13Rα2 Cell Dose and Total Cell Dose with their x 10 to the power of columns
+        infusion_df["CART-EGFR-IL13Ra2 Cell Dose"] = infusion_df[
+            "CART-EGFR-IL13Ra2 Cell Dose"
+        ].multiply(10 ** infusion_df["CART-EGFR-IL13Ra2 Cell Dose Exponent"])
+        infusion_df["Total Cell Dose"] = infusion_df["Total Cell Dose"].multiply(
+            10 ** infusion_df["Total Cell Dose Exponent"]
         )
-        # Create a new dataframe for %scFv Flow table with infusion_df
-        infusion_statA3 = get_stats_perc_df("%scFV (EGFR)", infusion1_df)
-        # Count the number of subjects that met the target %scFv
-        met_targetFlow_count = infusion1_df[
-            infusion1_df["Met Target % scFV Flow (Y/N) (≥2%)"] == "Y"
-        ].count()["Subject"]
-        infusion_statA3["Met Target % scFV Flow (Y/N) (≥2%)"] = (
-            str(met_targetFlow_count)
-            + " ("
-            + str(round(met_targetFlow_count / total_subject_count * 100, 2))
-            + "%)"
+        infusion_df = infusion_df.drop(
+            columns=["CART-EGFR-IL13Ra2 Cell Dose Exponent", "Total Cell Dose Exponent"]
         )
-        # Create a new dataframe for %scFV (Il13Rα2) with infusion_df
-        infusion_statA4 = get_stats_perc_df("%scFV (IL13Ra2)", infusion1_df)
-        # Combine the three dataframes
-        infusion_statA = pd.concat(
-            [infusion_statA1, infusion_statA2, infusion_statA3, infusion_statA4],
+
+        # Adding Met Target Dose column based on the condition of Total Cell Dose and CART-EGFR-IL13Rα2 Cell Dose if 'Target Cell Dose' is integer
+        infusion_df["Met Target Dose (Y/N)"] = infusion_df.apply(
+            lambda row: (
+                "Y"
+                if isinstance(row["Target Dose"], int)
+                and row["CART-EGFR-IL13Ra2 Cell Dose"] >= row["Target Dose"]
+                else ""
+            ),
             axis=1,
         )
-        infusion_statA = infusion_statA.replace([np.inf, -np.inf], "")
-        infusion_statA = infusion_statA.fillna("")
-        self.infusion_statA = infusion_statA
-        infusion_count.append(total_subject_count)
-        self.infusion_count = infusion_count
+        infusion_df["Met Target Dose (Y/N)"] = infusion_df.apply(
+            lambda row: (
+                "N"
+                if isinstance(row["Target Dose"], int)
+                and row["CART-EGFR-IL13Ra2 Cell Dose"] < row["Target Dose"]
+                else row["Met Target Dose (Y/N)"]
+            ),
+            axis=1,
+        )
+
+        # adding Met Target %scFv and filter out the rows that have NaN in Met Target %scFv
+        infusion_df["Met Target % scFV Flow (Y/N) (≥2%)"] = infusion_df[
+            infusion_df["%scFV (EGFR)"].notna()
+        ]["%scFV (EGFR)"].apply(lambda x: "Y" if x >= 2 else "N")
+        return infusion_df
+
+    def cohort_infusion_stats(self, cohort_df):
+        """One cohort's Treatment Statistics, and its number of subjects."""
+        # Count the number of subjects
+        total_subject_count = cohort_df["Subject"].nunique()
+        # Count the number of subjects that met the target dose and the target %scFv
+        met_target_counts = []
+        for column in ["Met Target Dose (Y/N)", "Met Target % scFV Flow (Y/N) (≥2%)"]:
+            met_count = cohort_df[cohort_df[column] == "Y"].count()["Subject"]
+            percentage = (
+                round(met_count / total_subject_count * 100, 2)
+                if total_subject_count
+                else 0.0
+            )
+            met_target_counts.append(str(met_count) + " (" + str(percentage) + "%)")
+
+        # Create a new dataframe for Total Cell Dose table with cohort_df
+        infusion_stat1 = get_stats_df("Total Cell Dose", cohort_df)
+        # Create a new dataframe for CAR T Cell Dose table with cohort_df
+        infusion_stat2 = get_stats_df("CART-EGFR-IL13Ra2 Cell Dose", cohort_df)
+        # Create a new dataframe for %scFv Flow table with cohort_df
+        infusion_stat3 = get_stats_perc_df("%scFV (EGFR)", cohort_df)
+        # Create a new dataframe for %scFV (Il13Rα2) with cohort_df
+        infusion_stat4 = get_stats_perc_df("%scFV (IL13Ra2)", cohort_df)
+        # Combine the four dataframes, keeping the three rows when a measure is blank throughout
+        infusion_stat = pd.concat(
+            [infusion_stat1, infusion_stat2, infusion_stat3, infusion_stat4],
+            axis=1,
+        ).reindex(["Mean ± SD", "Median", "Range"])
+        # Add the target counts in the output order
+        infusion_stat.insert(2, "Met Target Dose (Y/N)", met_target_counts[0])
+        infusion_stat.insert(
+            4, "Met Target % scFV Flow (Y/N) (≥2%)", met_target_counts[1]
+        )
+        infusion_stat = infusion_stat.replace([np.inf, -np.inf], "")
+        infusion_stat = infusion_stat.fillna("")
+        return infusion_stat, total_subject_count
+
+    def infusion_stats(self, infusion_df, infusionR_df):
+        # TREATMENT STATISTICS
+        # * Cohort A: the primary treatment (Day 0)
+        self.infusion_statA, infusion_countA = self.cohort_infusion_stats(
+            infusion_df[
+                (infusion_df["Cohort Assignment"] == "Cohort A")
+                & (infusion_df["Cycle"] == "N/A")
+            ]
+        )
+        # * Cohort B: each subject's first CAR T administration, whatever its cycle
+        # (the listing is sorted by Subject and Study Treatment Date)
+        cohort_B_df = infusion_df[infusion_df["Cohort Assignment"] == "Cohort B"]
+        self.infusion_statB, infusion_countB = self.cohort_infusion_stats(
+            cohort_B_df.drop_duplicates(subset=["Subject"], keep="first")
+        )
+        self.infusion_count = [infusion_countA, infusion_countB]
 
         # FORMATTING THE DATAFRAME
         # Day 0
@@ -732,11 +775,15 @@ class DSMB03325:
         )
         # adding '%' sign to %scFv Flow
         infusion_df["%scFV (EGFR)"] = infusion_df.apply(
-            lambda row: str(x) + "%" if pd.notna(x := row["%scFV (EGFR)"]) else x,
+            lambda row: (
+                str(x) + "%" if pd.notna(x := row["%scFV (EGFR)"]) and x != "" else x
+            ),
             axis=1,
         )
         infusion_df["%scFV (IL13Ra2)"] = infusion_df.apply(
-            lambda row: str(x) + "%" if pd.notna(x := row["%scFV (IL13Ra2)"]) else x,
+            lambda row: (
+                str(x) + "%" if pd.notna(x := row["%scFV (IL13Ra2)"]) and x != "" else x
+            ),
             axis=1,
         )
 
@@ -760,49 +807,127 @@ class DSMB03325:
         )
         # adding '%' sign to %scFv Flow
         infusionR_df["%scFV (EGFR)"] = infusionR_df.apply(
-            lambda row: str(x) + "%" if pd.notna(x := row["%scFV (EGFR)"]) else x,
+            lambda row: (
+                str(x) + "%" if pd.notna(x := row["%scFV (EGFR)"]) and x != "" else x
+            ),
             axis=1,
         )
         infusionR_df["%scFV (IL13Ra2)"] = infusionR_df.apply(
-            lambda row: str(x) + "%" if pd.notna(x := row["%scFV (IL13Ra2)"]) else x,
+            lambda row: (
+                str(x) + "%" if pd.notna(x := row["%scFV (IL13Ra2)"]) and x != "" else x
+            ),
             axis=1,
         )
 
-    def status_listing(self):
+    def tissue_listing(self):
         data = self.data
-        # AE and SAE data
-        AE_df = data["AE"][
+        # CART DETECTION IN TISSUE: tumor tissue sent to TCSL for qPCR while on study
+        RSC_collection_dates = {
+            "RSC": "Collection Date (IG_NS_NA_RSC1.DT_NS_NH_COLLDAT)",
+            # Cohort B's research specimens
+            "RSC2": "Collection Date (IG_NS_NA_RSC21.DT_NS_NH_COLLDAT)",
+        }
+        tissue_list = []
+        for form, collection_date in RSC_collection_dates.items():
+            RSC_new_col_name = {
+                collection_date: "Collection Date",
+                "Sample Type (IG_NS_NA_RSC2.CL_NS_YH_PCSMTYP_cl_NS_PCSMTYP1)": "Sample Type",
+                "Research Laboratory (IG_NS_NA_RSC2.CL_NS_NH_PCLBNAM_cl_NS_PCLBNAME1)": "Research Laboratory",
+            }
+            RSC_cols = ["Subject", "Event Date"] + list(RSC_new_col_name)
+            RSC_df = data.get(form, pd.DataFrame(columns=RSC_cols))[RSC_cols]
+            RSC_df = RSC_df.rename(columns=RSC_new_col_name)
+            RSC_df = RSC_df[
+                (RSC_df["Sample Type"] == "Tumor Tissue")
+                & (RSC_df["Research Laboratory"] == "TCSL")
+            ].copy()
+            # Use the visit's date when the collection date is missing
+            RSC_df["Collection Date"] = pd.to_datetime(
+                RSC_df["Collection Date"], errors="coerce"
+            ).fillna(pd.to_datetime(RSC_df["Event Date"], errors="coerce"))
+            tissue_list.append(RSC_df[["Subject", "Collection Date"]])
+        # One row per sample: the same sample can be entered at more than one visit
+        tissue_df = (
+            pd.concat(tissue_list, ignore_index=True)
+            .dropna(subset=["Collection Date"])
+            .drop_duplicates()
+        )
+
+        # Keep the samples taken on or after the subject's first CAR T, and count the days from it
+        first_treatment_df = self.first_treatment_dates.rename(
+            "First Treatment Date"
+        ).reset_index()
+        tissue_df = pd.merge(tissue_df, first_treatment_df, on="Subject", how="inner")
+        tissue_df["First Treatment Date"] = pd.to_datetime(
+            tissue_df["First Treatment Date"]
+        )
+        tissue_df = tissue_df[
+            tissue_df["Collection Date"] >= tissue_df["First Treatment Date"]
+        ].copy()
+        tissue_df["Study Day"] = "D+" + (
+            (
+                tissue_df["Collection Date"] - tissue_df["First Treatment Date"]
+            ).dt.days.astype(str)
+        )
+
+        # Site of Lesion/Laterality from the surgery on the day of the sample
+        MHSG_new_col_name = {
+            "Date of Surgery (IG_NS_NA_MHSG1.DT_NS_NH_SGDAT)": "Collection Date",
+            "Site of Lesion (IG_NS_NA_MHSG2.CL_NS_NH_LS_cl_NS_LESSITE1)": "Site of Lesion",
+            "Tumor Laterality (IG_NS_NA_MHSG2.CL_NS_NH_TL_cl_NS_TUMLAT1)": "Tumor Laterality",
+        }
+        MHSG_cols = ["Subject"] + list(MHSG_new_col_name)
+        MHSG_df = data.get("MHSG", pd.DataFrame(columns=MHSG_cols))[MHSG_cols]
+        MHSG_df = MHSG_df.rename(columns=MHSG_new_col_name)
+        MHSG_df["Collection Date"] = pd.to_datetime(
+            MHSG_df["Collection Date"], errors="coerce"
+        )
+        MHSG_df["Site of Lesion/Laterality"] = (
+            MHSG_df["Site of Lesion"].fillna("").astype(str)
+            + "/"
+            + MHSG_df["Tumor Laterality"].fillna("").astype(str)
+        ).str.strip("/")
+        # The first surgery entry of that day with a site or laterality
+        MHSG_df = MHSG_df[MHSG_df["Site of Lesion/Laterality"] != ""].drop_duplicates(
+            subset=["Subject", "Collection Date"]
+        )
+        tissue_df = pd.merge(
+            tissue_df,
+            MHSG_df[["Subject", "Collection Date", "Site of Lesion/Laterality"]],
+            on=["Subject", "Collection Date"],
+            how="left",
+        )
+        tissue_df = tissue_df.sort_values(["Subject", "Collection Date"])
+
+        # Sample Type and Results are left for the coordinator (TCSL's qPCR report)
+        tissue_df["Sample Type"] = ""
+        tissue_df["Results"] = ""
+
+        # *Re-order the columns and remove the columns that are not needed
+        tissue_df = tissue_df[
             [
                 "Subject",
-                "AE or SAE (IG_NS_NA_AE2.CL_NS_YH_AESEV_cl_NS_AESAE1)",
+                "Study Day",
+                "Sample Type",
+                "Site of Lesion/Laterality",
+                "Results",
             ]
-        ].copy()
-        AE_new_col_name = {
-            "AE or SAE (IG_NS_NA_AE2.CL_NS_YH_AESEV_cl_NS_AESAE1)": "AE or SAE?",
-        }
-        AE_df = AE_df.rename(columns=AE_new_col_name)
+        ].fillna("")
+        return tissue_df
 
+    def status_listing(self):
+        data = self.data
         status_df = self.enrollment_listing_df[
             self.enrollment_listing_df["Screen Fail"].str.strip() == "No"
         ][["Subject", "Cohort Assignment", "Dose Level Assignment"]]
 
-        status_df["AE"] = status_df["Subject"].apply(
-            lambda x: "Y" if x in AE_df["Subject"].values else "N"
-        )
-
-        status_df["SAE"] = status_df["Subject"].apply(
-            lambda x: (
-                "Y"
-                if x in AE_df[AE_df["AE or SAE?"] == "SAE"]["Subject"].values
-                else "N"
-            )
-        )
         # replaces all occurrences of NaN, positive infinity, and negative infinity in the infusion_df dataframe with empty strings.
         status_df = status_df.replace([np.nan, np.inf, -np.inf], "")
 
         # Event Group Name dictionary for Study Status column
         event_1_dict = {
             "eg_PTS": "Pre-Treatment",
+            "eg_PTS2": "Pre-Treatment",
             "eg_CSFVRP": "Pre-Treatment",
             "eg_PRMTX": "Primary Treatment",
             "eg_PRMTXFUP": "Primary Follow-up",
@@ -810,10 +935,12 @@ class DSMB03325:
             "eg_PRMTXFUP2": "Primary Follow-up",
             "eg_LTFUP1": "Long-Term Follow-up",
             "eg_LTFUP2": "Long-Term Follow-up",
+            "eg_LTFUPB2": "Long-Term Follow-up",
             "eg_LTFUEV1": "Long-Term Follow-up",
             "eg_LTFUEV2": "Long-Term Follow-up",
             "eg_LTFUPNV": "Long-Term Follow-up",
             "eg_PTSR": "Pre-Retreatment",
+            "eg_PTS2R": "Pre-Retreatment",
             "eg_PRMTXR": "Primary Retreatment",
             "eg_PRMTXFUPR": "Primary Retreatment Follow-up",
             "eg_PRMTXFUP2R": "Primary Retreatment Follow-up",
@@ -822,10 +949,35 @@ class DSMB03325:
             "eg_LTFUEV1R": "Retreatment Long-Term Follow-up",
             "eg_LTFUEV2R": "Retreatment Long-Term Follow-up",
             "eg_LTFUPNVR": "Retreatment Long-Term Follow-up",
+            # Cohort B's cycles, their follow-up visits and the end of its treatment
+            "eg_CBCY1": "Active Treatment",
+            "eg_CBCY2": "Active Treatment",
+            "eg_CBCY3": "Active Treatment",
+            "eg_CBCY4": "Active Treatment",
+            "eg_CBCY5": "Active Treatment",
+            "eg_CBCY6": "Active Treatment",
+            "eg_CBC1UNS": "Active Treatment",
+            "eg_CBC2UNS": "Active Treatment",
+            "eg_CBC3UNS": "Active Treatment",
+            "eg_CBC4UNS": "Active Treatment",
+            "eg_CBC5UNS": "Active Treatment",
+            "eg_CBC6UNS": "Active Treatment",
+            "eg_CBEST": "End of Study Treatment",
         }
 
         # Getting Study Status dataframe from SV, column Subject, Event Group Name and Event Date
         status_SV_df = data["DSSV"][
+            [
+                "Subject",
+                "Event Group Name",
+                "Event Date",
+            ]
+        ]
+
+        # Getting Study Status dataframe from DSSV2 (Cohort B's visits), column Subject, Event Group Name and Event Date
+        status_DSSV2_df = data.get(
+            "DSSV2", pd.DataFrame(columns=["Subject", "Event Group Name", "Event Date"])
+        )[
             [
                 "Subject",
                 "Event Group Name",
@@ -842,8 +994,10 @@ class DSMB03325:
             ]
         ]
 
-        # Combine DSSVLTFU with SV dataframe vertically
-        status_SV_df = pd.concat([status_SV_df, status_DSSVLTFU_df])
+        # Combine DSSV2 and DSSVLTFU with SV dataframe vertically
+        status_SV_df = pd.concat(
+            [status_SV_df, status_DSSV2_df, status_DSSVLTFU_df], ignore_index=True
+        )
         # Sort the dataframe by Subject and Event Date
         status_SV_df = status_SV_df.sort_values(by=["Subject", "Event Date"])
 
@@ -877,6 +1031,8 @@ class DSMB03325:
                 else ""
             ),
             axis=1,
+            # One value per row, even when no subject is eligible yet (an early cut-off)
+            result_type="reduce",
         )
         status_df["Event Group Name4"] = status_df["Subject"].apply(
             lambda x: (
@@ -994,67 +1150,18 @@ class DSMB03325:
         # replaces all occurrences of NaN, positive infinity, and negative infinity with empty strings.
         status_df = status_df.replace([np.nan, np.inf, -np.inf], "N/A")
 
-        # Gather all stats of each cohort
-        total_status_df = status_df.copy()
-
-        totalCH1_status_df = total_status_df[
-            total_status_df["Cohort Assignment"].isin(["Cohort A"])
-        ].copy()
-        # Total number of subjects for Cohort A
-        AECH1_total_count = get_stats_percentage("AE", totalCH1_status_df).T
-        SAECH1_total_count = get_stats_percentage("SAE", totalCH1_status_df).T
-        # merge AE and SAE dataframes
-        safetyCH1_total_df = pd.concat([AECH1_total_count, SAECH1_total_count], axis=1)
-
-        return (
-            AE_df,
-            status_df,
-            safetyCH1_total_df,
-        )
+        return status_df
 
     def TXSUB_status_listing(self):
         data = self.data
-        # AE and SAE data
-        AE_df = data["AE"][
-            [
-                "Subject",
-                "AE or SAE (IG_NS_NA_AE2.CL_NS_YH_AESEV_cl_NS_AESAE1)",
-            ]
-        ].copy()
-        AE_new_col_name = {
-            "AE or SAE (IG_NS_NA_AE2.CL_NS_YH_AESEV_cl_NS_AESAE1)": "AE or SAE?",
-        }
-        AE_df = AE_df.rename(columns=AE_new_col_name)
-
-        TXSUB_status_df = self.infusion_df["Subject"].copy()
-        TXSUB_status_df = TXSUB_status_df.sort_values()
-
-        # Merge left with the TXSUB_status_df and keep unique rows
+        # Treated subjects, once each (Cohort B has a Treatment Listing row per cycle)
         TXSUB_status_df = (
-            pd.merge(
-                TXSUB_status_df,
-                AE_df,
-                on="Subject",
-                how="left",
-            )
-            .drop(columns=["AE or SAE?"], errors="ignore")  # drop if exists
+            self.infusion_df[["Subject"]]
             .drop_duplicates()
+            .sort_values("Subject")
             .reset_index(drop=True)
         )
 
-        TXSUB_status_df["AE"] = TXSUB_status_df["Subject"].apply(
-            lambda x: "Y" if x in AE_df["Subject"].values else "N"
-        )
-
-        TXSUB_status_df["SAE"] = TXSUB_status_df["Subject"].apply(
-            lambda x: (
-                "Y"
-                if x in AE_df[AE_df["AE or SAE?"] == "SAE"]["Subject"].values
-                else "N"
-            )
-        )
-        # replaces all occurrences of NaN, positive infinity, and negative infinity in the TXSUB_status_df dataframe with empty strings.
-        TXSUB_status_df = TXSUB_status_df.replace([np.nan, np.inf, -np.inf], "")
         # Getting Study Status dataframe from SV, column Subject, Event Label and Event Date
         TXSUB_status_SV_df = data["DSSV"][
             [
@@ -1071,6 +1178,36 @@ class DSMB03325:
             ]
             == "Yes"
         ]
+
+        # Getting Cohort B's visits from DSSV2, column Subject, Event Label and Event Date
+        DSSV2_cols = [
+            "Subject",
+            "Event Group Label",
+            "Event Label",
+            "Event Date",
+            "Did the protocol-specified study visit occur? (IG_NS_NA_DSSV2.CL_YS_NH_SVOCCUR_cl_YS_YN1)",
+        ]
+        TXSUB_status_DSSV2_df = data.get("DSSV2", pd.DataFrame(columns=DSSV2_cols))[
+            DSSV2_cols
+        ]
+        TXSUB_status_DSSV2_df = TXSUB_status_DSSV2_df[
+            TXSUB_status_DSSV2_df[
+                "Did the protocol-specified study visit occur? (IG_NS_NA_DSSV2.CL_YS_NH_SVOCCUR_cl_YS_YN1)"
+            ]
+            == "Yes"
+        ]
+        # Combine DSSV2 with SV dataframe vertically
+        TXSUB_status_SV_df = pd.concat(
+            [
+                TXSUB_status_SV_df[
+                    ["Subject", "Event Group Label", "Event Label", "Event Date"]
+                ],
+                TXSUB_status_DSSV2_df[
+                    ["Subject", "Event Group Label", "Event Label", "Event Date"]
+                ],
+            ],
+            ignore_index=True,
+        )
 
         # Getting Study Status dataframe from DSSVLTFU, column Subject, Event Label and Event Date
         TXSUB_status_DSSVLTFU_df = data["DSSVLTFU"][
@@ -1171,8 +1308,12 @@ class DSMB03325:
 
         dsinit_df["Combined Reason"] = dsinit_df.apply(combine_reason, axis=1)
 
+        # Any phase but Retreatment, so Cohort B's own phase counts too
         primary_map = (
-            dsinit_df[dsinit_df["PhaseLTFU"] == "Primary Follow-Up"]
+            dsinit_df[
+                dsinit_df["PhaseLTFU"].notna()
+                & (dsinit_df["PhaseLTFU"] != "Retreatment")
+            ]
             .groupby("Subject")["Combined Reason"]
             .apply(lambda s: next((x for x in s if x.strip()), ""))
             .to_dict()
@@ -1220,9 +1361,14 @@ class DSMB03325:
                 if row["Event Group Label_x"]
                 in [
                     "Pre-Treatment Safety Visit",
+                    "Repeat Pre-Treatment Safety Visit",
                     "Pre-Retreatment Safety Visit",
+                    "Repeat Pre-Retreatment Safety Visit",
                     "CSF-Ventricular Reservoir Placement",
+                    "End of Study Treatment Visit",
                 ]
+                # Cohort B's visits, e.g. "Cycle 2 Day 28 (10/27/2026)"
+                or str(row["Event Label_x"]).startswith("Cohort B")
                 else f"{row['Event Group Label_x']}/{row['Event Label_x']} ({row['Event Date_x Str']})"
                 if row["Event Group Label_x"]
                 else ""
@@ -1299,16 +1445,8 @@ class DSMB03325:
                 "Last Study Visit Completed",
                 "End of Study Date",
                 "Reason for End of Study",
-                "AE",
-                "SAE",
             ]
         ]
-        # Safety stats for treated subjects
-        AE_total_treated = get_stats_percentage("AE", TXSUB_status_df).T
-        SAE_total_treated = get_stats_percentage("SAE", TXSUB_status_df).T
-        self.safetyTX_total_df = pd.concat(
-            [AE_total_treated, SAE_total_treated], axis=1
-        )
 
         TXSUB_status_df = TXSUB_status_df.replace(
             [np.nan, np.inf, -np.inf], "N/A"
@@ -1402,6 +1540,9 @@ class DSMB03325:
                     worksheet1.merge_range(
                         "F1:I1", "Cohort A Enrollment", bold_12_format
                     )
+                    worksheet1.merge_range(
+                        "J1:M1", "Cohort B Enrollment", bold_12_format
+                    )
                     worksheet1.write(1, 0, "Status", bold_11_format)
                     for i in range(len(self.status_list)):
                         worksheet1.write(
@@ -1432,10 +1573,10 @@ class DSMB03325:
                             bold_11_wrap_format,
                         )
 
-                    worksheet1.merge_range("A3:I3", "Legal Sex", bold_11_format)
-                    worksheet1.merge_range("A8:I8", "Age at Consent", bold_11_format)
-                    worksheet1.merge_range("A12:I12", "Race", bold_11_format)
-                    worksheet1.merge_range("A22:I22", "Ethnicity", bold_11_format)
+                    worksheet1.merge_range("A3:M3", "Legal Sex", bold_11_format)
+                    worksheet1.merge_range("A8:M8", "Age at Consent", bold_11_format)
+                    worksheet1.merge_range("A12:M12", "Race", bold_11_format)
+                    worksheet1.merge_range("A22:M22", "Ethnicity", bold_11_format)
 
                     worksheet1.autofit()
 
@@ -1479,17 +1620,17 @@ class DSMB03325:
                     worksheet2.autofit()
 
                     # DSMB-Status_Treated Subjects (moved up to follow Enrollment Listing)
-                    # * WRITING AND FORMATING DATA (AE/SAE hidden from display)
-                    txsub_display = self.TXSUB_status_df.drop(
-                        columns=["AE", "SAE"], errors="ignore"
-                    )
+                    # * WRITING AND FORMATING DATA
                     worksheet8 = writer.book.add_worksheet(
                         "DSMB-Status_Treated Subjects"
                     )
-                    for i in range(0, len(txsub_display)):
-                        for j in range(0, len(txsub_display.columns)):
+                    for i in range(0, len(self.TXSUB_status_df)):
+                        for j in range(0, len(self.TXSUB_status_df.columns)):
                             worksheet8.write(
-                                i + 2, j, txsub_display.iloc[i, j], normal_data_format
+                                i + 2,
+                                j,
+                                self.TXSUB_status_df.iloc[i, j],
+                                normal_data_format,
                             )
 
                     # * WRITING HEADER AND FORMATTING
@@ -1511,40 +1652,6 @@ class DSMB03325:
                         "G1:G2", "Reason for End of Study", bold_12_wrap_format
                     )
 
-                    # Safety Headers
-                    safety_total_df_subject_count = len(
-                        self.TXSUB_status_df["Subject"].unique()
-                    )
-                    worksheet8.merge_range(
-                        "J1:M1",
-                        "Safety Statistics (N="
-                        + str(safety_total_df_subject_count)
-                        + ")",
-                        bold_12_wrap_format,
-                    )
-                    worksheet8.merge_range("J2:K2", "Adverse Events", bold_11_format)
-                    worksheet8.merge_range(
-                        "L2:M2", "Serious Adverse Events ", bold_11_format
-                    )
-                    worksheet8.write("J3", "Yes", bold_11_format)
-                    worksheet8.write("K3", "No", bold_11_format)
-                    worksheet8.write("L3", "Yes", bold_11_format)
-                    worksheet8.write("M3", "No", bold_11_format)
-                    worksheet8.write("I4", "Cohort A", bold_11_format)
-
-                    # Safety Data
-                    safety_df = getattr(
-                        self, "safetyTX_total_df", self.safetyCH1_total_df
-                    )
-                    for i in range(0, len(safety_df)):
-                        for j in range(0, len(safety_df.columns)):
-                            worksheet8.write(
-                                i + 3,  # row 4 (1-based)
-                                j + 9,  # start at column J
-                                safety_df.iloc[i, j],
-                                normal_data_format,
-                            )
-
                     worksheet8.autofit()
 
                     # Study Tx Statistics
@@ -1558,6 +1665,15 @@ class DSMB03325:
                                 i + 3,
                                 j + 1,
                                 self.infusion_statA.iloc[i, j],
+                                normal_data_format,
+                            )
+                    # Cohort B
+                    for i in range(0, len(self.infusion_statB)):
+                        for j in range(0, len(self.infusion_statB.columns)):
+                            worksheet4.write(
+                                i + 7,
+                                j + 1,
+                                self.infusion_statB.iloc[i, j],
                                 normal_data_format,
                             )
 
@@ -1587,6 +1703,11 @@ class DSMB03325:
                         "Cohort A (N=" + str(self.infusion_count[0]) + ")",
                         bold_12_wrap_format,
                     )
+                    worksheet4.merge_range(
+                        "A7:G7",
+                        "Cohort B (N=" + str(self.infusion_count[1]) + ")*",
+                        bold_12_wrap_format,
+                    )
 
                     # Merge and format data
                     worksheet4.merge_range(
@@ -1595,14 +1716,33 @@ class DSMB03325:
                     worksheet4.merge_range(
                         "F4:F6", self.infusion_statA.iloc[0, 4], normal_data_format
                     )
+                    worksheet4.merge_range(
+                        "D8:D10", self.infusion_statB.iloc[0, 2], normal_data_format
+                    )
+                    worksheet4.merge_range(
+                        "F8:F10", self.infusion_statB.iloc[0, 4], normal_data_format
+                    )
 
                     for i in range(0, len(stat_order)):
                         worksheet4.write(
                             i + 3, 0, stat_order[i], bold_11_format
                         )  # Cohort A
+                        worksheet4.write(
+                            i + 7, 0, stat_order[i], bold_11_format
+                        )  # Cohort B
 
                     # * Autofit
                     worksheet4.autofit()
+
+                    # Footnote, written after autofit so it doesn't widen column A
+                    footnote_format = writer.book.add_format(
+                        {"font_name": "Calibri", "font_size": 9, "italic": True}
+                    )
+                    worksheet4.write(
+                        "A12",
+                        "* Cohort B statistics use each subject's first CAR T dose.",
+                        footnote_format,
+                    )
 
                     # DSMB-Infusion Listing
                     worksheet5 = writer.book.add_worksheet("DSMB-Treatment Listing")
@@ -1624,36 +1764,46 @@ class DSMB03325:
                     worksheet5.merge_range(
                         "C1:C2", "Dose Level Assignment", bold_12_wrap_format
                     )
+                    worksheet5.merge_range("D1:D2", "Cycle", bold_12_wrap_format)
                     worksheet5.merge_range(
-                        "D1:D2", "Study Treatment Date", bold_12_wrap_format
+                        "E1:E2", "Study Treatment Date", bold_12_wrap_format
                     )
                     worksheet5.merge_range(
-                        "E1:F1", "Product Administration Volumes", bold_12_wrap_format
+                        "F1:G1", "Product Administration Volumes", bold_12_wrap_format
                     )
                     worksheet5.merge_range(
-                        "G1:I1", "Cells Administered", bold_12_wrap_format
+                        "H1:J1", "Cells Administered", bold_12_wrap_format
                     )
                     worksheet5.merge_range(
-                        "J1:L1", "Transduction Efficiency", bold_12_wrap_format
+                        "K1:M1", "Transduction Efficiency", bold_12_wrap_format
                     )
-                    worksheet5.write("E2", "Volume CSF Removed", bold_12_wrap_format)
-                    worksheet5.write("F2", "Volume Administered", bold_12_wrap_format)
-                    worksheet5.write("G2", "Total Cell Dose", bold_12_wrap_format)
+                    worksheet5.write("F2", "Volume CSF Removed", bold_12_wrap_format)
+                    worksheet5.write("G2", "Volume Administered", bold_12_wrap_format)
+                    worksheet5.write("H2", "Total Cell Dose", bold_12_wrap_format)
                     worksheet5.write(
-                        "H2", "CART-EGFR-IL13Ra2 Cell Dose", bold_12_wrap_format
+                        "I2", "CART-EGFR-IL13Ra2 Cell Dose", bold_12_wrap_format
                     )
-                    worksheet5.write("I2", "Met Target Dose (Y/N)", bold_12_wrap_format)
-                    worksheet5.write("J2", "%scFV (EGFR)", bold_12_wrap_format)
+                    worksheet5.write("J2", "Met Target Dose (Y/N)", bold_12_wrap_format)
+                    worksheet5.write("K2", "%scFV (EGFR)", bold_12_wrap_format)
                     worksheet5.write(
-                        "K2",
+                        "L2",
                         "Met Target % scFV (EGFR) Flow (Y/N) (≥2%)",
                         bold_12_wrap_format,
                     )
-                    worksheet5.write("L2", "%scFV (IL13Ra2)", bold_12_wrap_format)
+                    worksheet5.write("M2", "%scFV (IL13Ra2)", bold_12_wrap_format)
 
                     worksheet5.autofit()
 
                     worksheet9 = writer.book.add_worksheet("DSMB-CART Detection_Tissue")
+                    # * WRITING AND FORMATING DATA
+                    for i in range(0, len(self.tissue_df)):
+                        for j in range(0, len(self.tissue_df.columns)):
+                            worksheet9.write(
+                                i + 1,
+                                j,
+                                self.tissue_df.iloc[i, j],
+                                normal_data_format,
+                            )
 
                     # * WRITING HEADER AND FORMATTING
                     worksheet9.write("A1", "Subject ID", bold_12_wrap_format)
