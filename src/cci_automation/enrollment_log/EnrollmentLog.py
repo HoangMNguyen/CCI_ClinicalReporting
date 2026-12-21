@@ -33,6 +33,7 @@ SUPPORTED_STUDIES = (
     "15122",
     "15420",
     "16321",
+    "27225",
     "30425",
     "50425",
 )
@@ -127,6 +128,10 @@ class EnrollmentLog:
             from .EnrollmentLog30425 import EnrollmentLog30425
 
             output_df = EnrollmentLog30425(self.data)
+        elif self.study_name == "27225":
+            from .EnrollmentLog27225 import EnrollmentLog27225
+
+            output_df = EnrollmentLog27225(self.data)
         else:
             raise UnsupportedStudyError(WORKFLOW, self.study_name, SUPPORTED_STUDIES)
         return output_df
@@ -516,6 +521,31 @@ class EnrollmentLog:
                         0, i, self.output_df.columns.values[i], pink_header_format
                     )
                 for i in range(28, 29):
+                    worksheet.write(
+                        0, i, self.output_df.columns.values[i], yellow_header_format
+                    )
+            elif self.study_name == "27225":
+                for i in range(0, 7):
+                    worksheet.write(
+                        0, i, self.output_df.columns.values[i], blue_header_format
+                    )
+                for i in range(7, 11):
+                    worksheet.write(
+                        0, i, self.output_df.columns.values[i], purple_header_format
+                    )
+                for i in range(11, 15):
+                    worksheet.write(
+                        0, i, self.output_df.columns.values[i], green_header_format
+                    )
+                for i in range(15, 16):
+                    worksheet.write(
+                        0, i, self.output_df.columns.values[i], pink_header_format
+                    )
+                for i in range(16, 21):
+                    worksheet.write(
+                        0, i, self.output_df.columns.values[i], lavender_header_format
+                    )
+                for i in range(21, 22):
                     worksheet.write(
                         0, i, self.output_df.columns.values[i], yellow_header_format
                     )
