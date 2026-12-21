@@ -20,7 +20,7 @@ are below.
 
 | Page | Input | Suggested name | Notes |
 | --- | --- | --- | --- |
-| Enrollment log | Study + Corelisting ZIP | `<study> Enrollment Log` | Studies 03325, 03821, 10325, 11823, 12423, 15122, 15420, 16321, 30425, 50425. Optional cut-off date. |
+| Enrollment log | Study + Corelisting ZIP | `<study> Enrollment Log` | Studies 03325, 03821, 10325, 11823, 12423, 15122, 15420, 16321, 27225, 30425, 50425. Optional cut-off date. |
 | DSMB report | Study + Corelisting ZIP | `<study> DSMB Report` | Studies 03325, 03821, 10325, 11823, 12423, 15122, 15420, 16321. Optional cut-off date. |
 | Format tools | CSV or XLSX file | `<file>_formatted` | Keeps lab ranges such as 10-20 as text, takes the leading zeros out of dates in columns whose name says "date" (as text: 03/05/2026 becomes 3/5/2026), and drops the ".1" pandas adds to a repeated column name. A CSV saved by Excel in Windows' own encoding is read too. |
 
