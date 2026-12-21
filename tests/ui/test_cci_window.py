@@ -152,11 +152,11 @@ def test_a_zip_named_for_an_unlisted_study_is_flagged(window):
     page = window.dsmb
     before = page.study.currentText()
 
-    page.corelisting.set_path("C:/Downloads/Core_Listings_30425_x.zip")
+    page.corelisting.set_path("C:/Downloads/Core_Listings_99999_x.zip")
 
     assert page.study.currentText() == before
     assert page.banner.kind() == "warning"
-    assert "isn't set up for study 30425" in page.banner.text()
+    assert "isn't set up for study 99999" in page.banner.text()
     page.corelisting.set_path("C:/Downloads/export.zip")  # Names no study.
     assert page.banner.text() == ""
 

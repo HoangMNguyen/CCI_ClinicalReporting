@@ -34,6 +34,7 @@ SUPPORTED_STUDIES = (
     "15122",
     "15420",
     "16321",
+    "30425",
 )
 
 
@@ -64,6 +65,8 @@ def _report_builder(study: str):
         from .DSMB15420 import DSMB15420 as builder
     elif study == "16321":
         from .DSMB16321 import DSMB16321 as builder
+    elif study == "30425":
+        from .DSMB30425 import DSMB30425 as builder
     else:
         raise UnsupportedStudyError(WORKFLOW, study, SUPPORTED_STUDIES)
     return builder

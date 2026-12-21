@@ -305,9 +305,9 @@ def test_a_real_dsmb_module_hands_back_its_workbook(study):
 
 
 def test_a_zip_named_for_a_study_without_a_dsmb_report_says_so():
-    export = _renamed(_export_03325(), "30425")
+    export = _renamed(_export_03325(), "99999")
 
-    with pytest.raises(UnsupportedStudyError, match="isn't set up for study 30425"):
+    with pytest.raises(UnsupportedStudyError, match="isn't set up for study 99999"):
         dsmb.run(export, study="03325")
 
 
